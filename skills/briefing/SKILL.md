@@ -1,6 +1,6 @@
 ---
 name: briefing
-description: Present complex research, multi-part explanations, or contextual decisions as paced browser briefings through the `briefing` CLI. Use when an answer is too long or dependent on earlier context to read well as one chat message, or when the user asks for a briefing.
+description: "Present complex research, multi-part explanations, or contextual decisions as paced browser briefings. Use the `briefing` CLI whenever the user asks for a briefing. Also use it proactively for detailed answers that would take more than a couple of paragraphs. Keep short, simple answers in chat."
 ---
 
 # Briefing
@@ -8,10 +8,6 @@ description: Present complex research, multi-part explanations, or contextual de
 `briefing` opens a paced browser briefing for complex agent output. The user reads one idea
 at a time, can comment on exact passages, answer your questions, and submit feedback for
 you to act on.
-
-Use this skill when you need to create a briefing through the `briefing` CLI. It fits
-substantial research, layered explanations, or decisions that need context first; keep short
-or simple answers in chat.
 
 ## Discover usage
 

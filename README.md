@@ -68,9 +68,7 @@ mise use -g github:JacobHayes/briefing@latest
 Optionally link `skills/briefing` into a harness's skills directory for raw CLI use if it does
 not use the MCP server or Pi extension; those integrations already carry their own guidance.
 
-**3. Ask for one.** Say "brief me on the options for X" or just let the agent decide: it is
-told to open a briefing whenever an answer crosses a complexity threshold and to stay in
-chat for anything short.
+**3. Ask for one.** Say "brief me on the options for X" or just let the agent decide.
 
 ## How it works
 

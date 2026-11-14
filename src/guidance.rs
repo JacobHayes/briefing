@@ -6,8 +6,6 @@ use std::time::Duration;
 use crate::content::{MAX_CHUNKS, MAX_KEY_POINTS, MAX_OPTIONS, MIN_OPTIONS};
 use crate::hub::HubConfig;
 
-const SKILL_DESCRIPTION: &str = "Present complex research, multi-part explanations, or contextual decisions as paced browser briefings through the `briefing` CLI. Use when an answer is too long or dependent on earlier context to read well as one chat message, or when the user asks for a briefing.";
-
 #[derive(Clone, Copy)]
 struct Surface {
     use_action: &'static str,
@@ -19,9 +17,8 @@ const CLI_SURFACE: Surface = Surface { use_action: "the `briefing` CLI", create_
 
 fn when_to_brief(surface: Surface) -> String {
     format!(
-        "Use {} proactively whenever an answer crosses a complexity threshold: substantial research with dependent \
-         findings, multi-part explanations, or decisions that need context. Keep short and simple answers as normal \
-         chat.",
+        "Use {} whenever the user asks for a briefing. Also use it proactively for detailed answers that would \
+         take more than a couple of paragraphs. Keep short, simple answers in chat.",
         surface.use_action
     )
 }
@@ -138,10 +135,16 @@ pub fn cli_guidance() -> String {
 
 /// Markdown for the CLI-focused Agent Skill.
 pub fn skill_guidance() -> String {
+    // A JSON string is a valid YAML double-quoted scalar.
+    let description = serde_json::to_string(&format!(
+        "Present complex research, multi-part explanations, or contextual decisions as paced browser briefings. {}",
+        when_to_brief(CLI_SURFACE)
+    ))
+    .expect("a string serializes");
     format!(
         r#"---
 name: briefing
-description: {SKILL_DESCRIPTION}
+description: {description}
 ---
 
 # Briefing
@@ -149,10 +152,6 @@ description: {SKILL_DESCRIPTION}
 `briefing` opens a paced browser briefing for complex agent output. The user reads one idea
 at a time, can comment on exact passages, answer your questions, and submit feedback for
 you to act on.
-
-Use this skill when you need to create a briefing through the `briefing` CLI. It fits
-substantial research, layered explanations, or decisions that need context first; keep short
-or simple answers in chat.
 
 ## Discover usage
 

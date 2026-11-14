@@ -36,9 +36,9 @@ reason to open a briefing more often.
 
 ## Interaction model
 
-Activation is proactive: when an answer crosses the complexity threshold the agent calls
-`brief_user` without waiting to be asked, after finishing the research and reasoning. The
-call validates the content, registers it, and hands back a link. What the user sees:
+Activation is on request or proactive (see `when_to_brief` in `src/guidance.rs`): the agent
+calls `brief_user` after finishing the research and reasoning. The call validates the content,
+registers it, and hands back a link. What the user sees:
 
 - **One semantic chunk per screen**, presented as an article: title, one-line purpose, lead
   point, key points, and optional inline details (links cite sources in the text). A single
