@@ -221,7 +221,8 @@ pending after `--wait-seconds`), 130 interrupted, 1 on errors.
 | `--port N` (`BRIEFING_PORT`) | Port this machine's hub listens on (default 7789) |
 | `BRIEFING_STATE_DIR` | Where this machine's hub keeps records (default `$XDG_STATE_HOME/briefing/briefings`). One hub owns it at a time (`.hub.lock`) and advertises itself in `.hub.json` |
 | `BRIEFING_CONFIG` | Override the settings file path |
-| `BRIEFING_BROWSER`, `BRIEFING_LOG` | Override the browser opener; tracing filter |
+| `BRIEFING_BROWSER`, `BROWSER` | First nonblank value wins, even on headless hosts. Use one executable (e.g. `rex-open`), not a shell command. It receives the URL as its only argument. Without either variable, headless Linux skips opening; graphical sessions use the system opener. |
+| `BRIEFING_LOG` | Tracing filter |
 
 ### Per-machine configuration
 

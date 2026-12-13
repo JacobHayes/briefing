@@ -22,10 +22,13 @@ pub fn graphical_session_available() -> bool {
 /// Try to open `url`. `Ok(false)` means there was no graphical session to use;
 /// `Err` means an opener was attempted and failed.
 pub async fn open_url(url: &str) -> anyhow::Result<bool> {
-    if let Ok(custom) = std::env::var("BRIEFING_BROWSER")
-        && !custom.trim().is_empty()
-    {
-        return run(custom.trim(), &[url]).await.map(|_| true);
+    // An explicit opener can reach a browser on another machine without a local display.
+    for name in ["BRIEFING_BROWSER", "BROWSER"] {
+        if let Ok(custom) = std::env::var(name)
+            && !custom.trim().is_empty()
+        {
+            return run(custom.trim(), &[url]).await.map(|_| true);
+        }
     }
     if !graphical_session_available() {
         return Ok(false);

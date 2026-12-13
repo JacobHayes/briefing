@@ -11,6 +11,32 @@ mod common;
 
 use common::Machine;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_browser_precedence_and_opt_out() {
+    let machine = Machine::new();
+    let opened = |enabled: bool, custom: &str, browser: &str| {
+        let output = machine
+            .command()
+            .args(["present", "--json", "assets/demo.json"])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("BRIEFING_OPEN", enabled.to_string())
+            .env("BRIEFING_BROWSER", custom)
+            .env("BROWSER", browser)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let created: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        created["openedBrowser"].as_bool().unwrap()
+    };
+    assert!(opened(true, " ", "true"));
+    assert!(opened(true, "true", "false"));
+    assert!(!opened(true, "false", "true"));
+    assert!(!opened(false, "", "true"));
+    assert!(!opened(true, "", " "));
+}
+
 /// The hub that owns `machine`'s state dir, once one answers.
 async fn wait_running(machine: &Machine) -> HubFile {
     let deadline = Instant::now() + Duration::from_secs(10);
