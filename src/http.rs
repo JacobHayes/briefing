@@ -43,6 +43,9 @@ pub struct HttpConfig {
     /// Authorities accepted by every route, already split: an entry without a port accepts any
     /// port, an entry carrying one must match it exactly.
     allowed: Vec<(String, Option<u16>)>,
+    /// True in authenticated HTTPS mode: pin exact origin (no plain-HTTP bound-IP fallback)
+    /// and serve attachments with `private, no-store`.
+    pub strict_auth: bool,
 }
 
 /// How `url` - and so rmcp and every briefing URL - spells an IP host: an IPv6 literal bracketed
@@ -79,7 +82,19 @@ impl HttpConfig {
         {
             allowed.push((host.to_string(), url.port()));
         }
-        Self { public_origin, allowed }
+        Self { public_origin, allowed, strict_auth: false }
+    }
+
+    /// Strict HTTPS mode: only the exact `public_origin` authority is allowed (and `listener_origin`
+    /// when a separate agent port serves the machine API). No plain-HTTP bound-IP fallback.
+    pub fn new_strict(public_origin: String, listener_origin: &str) -> Self {
+        let mut allowed = Vec::new();
+        if let Ok(url) = url::Url::parse(listener_origin)
+            && let Some(host) = url.host_str()
+        {
+            allowed.push((host.to_string(), url.port()));
+        }
+        Self { public_origin, allowed, strict_auth: true }
     }
 
     /// The allow-list as authority strings, for consumers that keep their own copy (rmcp's
@@ -119,6 +134,9 @@ impl HttpConfig {
         let public = url::Url::parse(&self.public_origin).map(|public| public.origin());
         if public.is_ok_and(|public| public == url.origin()) {
             return true;
+        }
+        if self.strict_auth {
+            return false;
         }
         // `url` already canonicalizes the host, so this skips `host_allowed`'s normalization.
         let bound = &self.allowed[0].0;
@@ -290,7 +308,8 @@ async fn attachment(
     if status == StatusCode::PARTIAL_CONTENT {
         headers.insert(header::CONTENT_RANGE, header_value(format!("bytes {start}-{}/{len}", end - 1)));
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+    let cache = if state.config.strict_auth { "private, no-store" } else { "private, max-age=31536000, immutable" };
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'"));
     Ok(response)
@@ -582,8 +601,29 @@ async fn agent_wait(
     State(site): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<WaitQuery>,
+    device: Option<axum::Extension<crate::auth_http::AuthenticatedDevice>>,
 ) -> Result<Response, HubError> {
-    let outcome = site.hub.wait(&id, clamp_wait(query.timeout_secs)).await?;
+    let wait_dur = clamp_wait(query.timeout_secs);
+    let outcome = if let (Some(auth), Some(axum::Extension(dev))) = (&site.auth, device) {
+        let mut rx = auth.subscribe_revocations();
+        let wait_fut = site.hub.wait(&id, wait_dur);
+        tokio::pin!(wait_fut);
+        loop {
+            tokio::select! {
+                res = &mut wait_fut => break res?,
+                changed = rx.changed() => {
+                    if changed.is_err() || !auth.is_device_active(&dev.0) {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({"error": "client certificate revoked"}),
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        site.hub.wait(&id, wait_dur).await?
+    };
     let body = serde_json::to_value(BriefingOutcome { briefing_id: id, outcome }).unwrap_or_default();
     Ok(json_response(StatusCode::OK, body))
 }
@@ -617,6 +657,8 @@ pub fn router(site: Arc<Site>, mcp: Option<Router<Arc<Site>>>) -> Router {
         unversioned = unversioned.merge(mcp.layer(DefaultBodyLimit::max(MAX_AGENT_REQUEST_BYTES)));
     }
     let page_api = Router::new()
+        .route("/api/briefings", get(agent_list))
+        .route("/api/briefings/{id}/cancel", post(agent_cancel))
         .route("/api/{id}/presentation", get(presentation))
         .route("/api/{id}/draft", axum::routing::put(save_draft))
         .route("/api/{id}/complete", post(complete))
@@ -636,13 +678,53 @@ pub fn router(site: Arc<Site>, mcp: Option<Router<Arc<Site>>>) -> Router {
     unversioned.merge(versioned).layer(middleware::from_fn_with_state(state.clone(), check_host)).with_state(state)
 }
 
+/// Browser-only HTTPS router for authenticated mode (passkey + session cookie).
+/// Never serves `/agent/*`, `/control/shutdown`, or `/mcp`.
+pub fn browser_router(site: Arc<Site>, auth: Arc<crate::auth::AuthRuntime>) -> Router {
+    let protected_unversioned = Router::new()
+        .route(&format!("{}{{name}}", assets::ASSET_PREFIX), get(asset))
+        .route("/briefing/{id}", get(page))
+        .route("/briefing/{id}/images/{name}", get(attachment))
+        .route("/", get(dashboard));
+    let protected_api = Router::new()
+        .route("/api/briefings", get(agent_list))
+        .route("/api/briefings/{id}/cancel", post(agent_cancel))
+        .route("/api/{id}/presentation", get(presentation))
+        .route("/api/{id}/draft", axum::routing::put(save_draft))
+        .route("/api/{id}/complete", post(complete))
+        .route("/api/{id}/cancel", post(cancel_from_browser))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .route_layer(middleware::from_fn(protocol_layer));
+    let protected = protected_unversioned
+        .merge(protected_api)
+        .with_state(site.clone())
+        .layer(middleware::from_fn_with_state(auth.clone(), crate::auth_http::require_browser_session));
+    let public = Router::new().route("/healthz", get(healthz)).merge(crate::auth_http::auth_routes(auth));
+    public.merge(protected).layer(middleware::from_fn_with_state(site, check_host))
+}
+
+/// Agent-only mTLS HTTPS router for authenticated mode (`/agent/briefings` family only).
+/// Never serves browser pages, dashboard, passkey routes, `/control/shutdown`, or `/mcp`.
+pub fn agent_router(site: Arc<Site>, auth: Arc<crate::auth::AuthRuntime>) -> Router {
+    let agent_api = Router::new()
+        .route("/agent/briefings", post(agent_create).layer(DefaultBodyLimit::disable()).get(agent_list))
+        .route("/agent/briefings/{id}", get(agent_info))
+        .route("/agent/briefings/{id}/wait", get(agent_wait))
+        .route("/agent/briefings/{id}/cancel", post(agent_cancel))
+        .layer(DefaultBodyLimit::max(MAX_AGENT_REQUEST_BYTES))
+        .layer(middleware::from_fn(protocol_layer))
+        .with_state(site.clone())
+        .layer(middleware::from_fn_with_state(auth, crate::auth_http::require_agent_device));
+    agent_api.layer(middleware::from_fn_with_state(site, check_host))
+}
+
 pub struct RunningServer {
     pub local_addr: SocketAddr,
     /// Address reachable by clients on this machine, even without a host tailnet interface.
     pub client_addr: SocketAddr,
     pub shutdown: CancellationToken,
     pub task: tokio::task::JoinHandle<()>,
-    background: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) background: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningServer {
@@ -712,6 +794,7 @@ mod tests {
         HttpConfig {
             public_origin: "http://127.0.0.1:4000".into(),
             allowed: vec![("127.0.0.1".into(), None), ("briefings.example".into(), None)],
+            strict_auth: false,
         }
     }
 

@@ -3,6 +3,8 @@
 
 pub mod assets;
 pub mod attachments;
+pub mod auth;
+pub mod auth_http;
 pub mod backend;
 pub mod bind;
 pub mod browser;

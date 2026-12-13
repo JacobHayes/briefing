@@ -60,7 +60,7 @@
       button.disabled = true;
       button.textContent = "Cancelling…";
       try {
-        const response = await fetch(`/agent/briefings/${encodeURIComponent(b.briefingId)}/cancel`, { method: "POST", headers: { "briefing-protocol": PROTOCOL } });
+        const response = await fetch(`/api/briefings/${encodeURIComponent(b.briefingId)}/cancel`, { method: "POST", headers: { "briefing-protocol": PROTOCOL } });
         if (!response.ok) throw new Error("HTTP " + response.status);
         const result = await response.json();
         document.getElementById("summary").textContent = result.cancelled ? "Briefing cancelled; refreshing…" : "Briefing was already finished; refreshing…";
@@ -109,7 +109,7 @@
 
     async function refresh() {
       try {
-        const response = await fetch("/agent/briefings", { cache: "no-store", headers: { "briefing-protocol": PROTOCOL } });
+        const response = await fetch("/api/briefings", { cache: "no-store", headers: { "briefing-protocol": PROTOCOL } });
         if (!response.ok) throw new Error("HTTP " + response.status);
         const { briefings } = await response.json();
         const active = briefings.filter(b => b.status === "active");

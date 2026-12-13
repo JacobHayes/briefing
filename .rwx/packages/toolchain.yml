@@ -5,9 +5,11 @@ package: true
 
 tasks:
   # Everything mise.toml declares: rust (+ components, targets), zig, cargo-zigbuild, node.
+  # Also install cmake for aws-lc-sys (pulled in by tailscale-rs) when cross-compiling.
   - key: tools
     use: package.use
     run: |
+      sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
       curl https://mise.run | sh
       export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
       mise trust mise.toml && MISE_YES=1 mise install

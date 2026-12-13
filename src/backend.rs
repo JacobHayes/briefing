@@ -57,6 +57,8 @@ pub struct Site {
     pub target: BindTarget,
     /// How far its links reach: the bound address's scope, unless a public origin fronts it.
     pub scope: Scope,
+    /// Present only in authenticated HTTPS hub mode.
+    pub auth: Option<Arc<crate::auth::AuthRuntime>>,
 }
 
 impl Site {
@@ -93,6 +95,7 @@ impl Site {
             config: HttpConfig::new(site.config.public_origin.clone(), local.host),
             target: local,
             scope: Scope::Tailnet,
+            auth: None,
         });
         running.client_addr = addr;
         let task = http::serve_task(http::router(private, None), clients, running.shutdown.clone());
@@ -112,10 +115,102 @@ impl Site {
             .map(|origin| origin.trim_end_matches('/').to_string())
             .unwrap_or_else(|| http::origin_for(target.host, port));
         let config = HttpConfig::new(public_origin, target.host);
-        let site = Arc::new(Site { hub, config, target, scope });
+        let site = Arc::new(Site { hub, config, target, scope, auth: None });
         let running = http::serve_listener(http::router(site.clone(), mcp(&site)), listener)?;
         let sweeper = start_hub_sweeper(site.hub.clone(), running.shutdown.clone(), SWEEP_EVERY);
         Ok((site, running.with_background_task(sweeper)))
+    }
+
+    /// Start the dual-listener authenticated HTTPS hub:
+    /// - `browser_port`: HTTPS with WebAuthn passkeys and browser sessions.
+    /// - `agent_port`: mTLS HTTPS requiring an approved client certificate.
+    ///
+    /// Both share one `Hub`, one sweeper, and one hot-reloaded `AuthRuntime`.
+    pub async fn start_authenticated(
+        hub: Arc<Hub>,
+        auth: Arc<crate::auth::AuthRuntime>,
+        bind_ip: std::net::IpAddr,
+        hostname: &str,
+        browser_port: u16,
+        agent_port: u16,
+    ) -> anyhow::Result<(Arc<Site>, RunningServer, std::net::SocketAddr)> {
+        let browser_tls = auth.browser_tls_config()?;
+        let agent_tls = auth.agent_tls_config()?;
+        let browser_tcp = http::bind(bind_ip, browser_port).await?;
+        let agent_tcp = http::bind(bind_ip, agent_port).await?;
+        let actual_browser_port = browser_tcp.local_addr()?.port();
+        let actual_agent_addr = agent_tcp.local_addr()?;
+        let actual_agent_port = actual_agent_addr.port();
+
+        let browser_origin = format!("https://{hostname}:{actual_browser_port}");
+        let agent_origin = format!("https://{hostname}:{actual_agent_port}");
+        let target = BindTarget::explicit(bind_ip);
+        let browser_site = Arc::new(Site {
+            hub: hub.clone(),
+            config: HttpConfig::new_strict(browser_origin.clone(), &browser_origin),
+            target: target.clone(),
+            scope: Scope::Hub,
+            auth: Some(auth.clone()),
+        });
+        let agent_site = Arc::new(Site {
+            hub,
+            config: HttpConfig::new_strict(browser_origin, &agent_origin),
+            target,
+            scope: Scope::Hub,
+            auth: Some(auth.clone()),
+        });
+
+        let browser_listener = crate::auth_http::TlsListener::new(browser_tcp, browser_tls)?;
+        let agent_listener = crate::auth_http::TlsListener::new(agent_tcp, agent_tls)?;
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let b_sig = shutdown.clone();
+        let b_router = http::browser_router(browser_site.clone(), auth.clone());
+        let browser_task = tokio::spawn(async move {
+            let server = axum::serve(
+                browser_listener,
+                b_router.into_make_service_with_connect_info::<crate::auth_http::TlsPeer>(),
+            )
+            .with_graceful_shutdown(async move { b_sig.cancelled().await });
+            if let Err(error) = server.await {
+                tracing::error!(%error, "authenticated browser HTTPS server stopped");
+            }
+        });
+
+        let a_sig = shutdown.clone();
+        let a_router = http::agent_router(agent_site, auth.clone());
+        let agent_task = tokio::spawn(async move {
+            let server = axum::serve(
+                agent_listener,
+                a_router.into_make_service_with_connect_info::<crate::auth_http::TlsPeer>(),
+            )
+            .with_graceful_shutdown(async move { a_sig.cancelled().await });
+            if let Err(error) = server.await {
+                tracing::error!(%error, "authenticated agent mTLS server stopped");
+            }
+        });
+
+        let sweeper = start_hub_sweeper(browser_site.hub.clone(), shutdown.clone(), SWEEP_EVERY);
+        // Poll devices.json mtime once per second so revocations abort active long-polls immediately.
+        let r_sig = shutdown.clone();
+        let r_auth = auth;
+        let reloader = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = r_sig.cancelled() => break,
+                    _ = interval.tick() => r_auth.refresh_devices_if_changed(),
+                }
+            }
+        });
+
+        let local_addr = std::net::SocketAddr::new(bind_ip, actual_browser_port);
+        let running =
+            RunningServer { local_addr, client_addr: local_addr, shutdown, task: browser_task, background: Vec::new() }
+                .with_background_task(agent_task)
+                .with_background_task(sweeper)
+                .with_background_task(reloader);
+        Ok((browser_site, running, actual_agent_addr))
     }
 
     /// Validate and register a presentation. Opening a browser is the creating [`Backend`]'s
@@ -194,6 +289,34 @@ enum Payload {
     },
 }
 
+/// Distinguish TLS/certificate/identity failures (fatal — fail fast) from transient network
+/// outages (`HubUnreachable` — retried during `wait`).
+fn classify_transport_error(base: &str, error: &(dyn std::error::Error + 'static)) -> anyhow::Error {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = cur {
+        if err.is::<rustls::Error>()
+            || err
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        {
+            return anyhow::anyhow!("TLS/authentication error connecting to {base}: {err}");
+        }
+        let msg = err.to_string().to_lowercase();
+        if msg.contains("invalid peer certificate")
+            || msg.contains("unknown issuer")
+            || msg.contains("certificate")
+            || msg.contains("fatal alert")
+            || msg.contains("tls alert")
+            || msg.contains("handshake failure")
+        {
+            return anyhow::anyhow!("TLS/authentication error connecting to {base}: {err}");
+        }
+        cur = err.source();
+    }
+    HubUnreachable(base.to_string()).into()
+}
+
 /// Minimal HTTP(S) client for the hub API: hyper + rustls with bundled webpki roots, so the
 /// binary cross-compiles without platform TLS frameworks. Clones share one connection pool.
 #[derive(Clone)]
@@ -219,9 +342,24 @@ struct RemoteList {
 
 impl RemoteBackend {
     pub fn new(base: &str) -> anyhow::Result<Self> {
+        Self::new_with_tls(base, None)
+    }
+
+    pub fn new_with_tls(base: &str, tls: Option<&crate::auth::ClientTlsConfig>) -> anyhow::Result<Self> {
         crate::tls::init();
-        let https =
-            hyper_rustls::HttpsConnectorBuilder::new().with_webpki_roots().https_or_http().enable_http1().build();
+        let https = match tls {
+            Some(cfg) => {
+                let tls_config = crate::auth::build_client_tls_config(cfg)?;
+                hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config(tls_config)
+                    .https_only()
+                    .enable_http1()
+                    .build()
+            }
+            None => {
+                hyper_rustls::HttpsConnectorBuilder::new().with_webpki_roots().https_or_http().enable_http1().build()
+            }
+        };
         let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https);
         Ok(Self { client, base: base.trim_end_matches('/').to_string() })
     }
@@ -260,7 +398,7 @@ impl RemoteBackend {
         let response = tokio::time::timeout(timeout, self.client.request(request))
             .await
             .map_err(|_| HubRequestTimeout)?
-            .map_err(|_| HubUnreachable(self.base.clone()))?;
+            .map_err(|error| classify_transport_error(&self.base, &error))?;
         let status = response.status();
         // A proxy in front of a hub that is down or restarting answers for it: the hub is
         // unreachable, not speaking some other protocol. The hub itself never sends these.
@@ -271,6 +409,14 @@ impl RemoteBackend {
                 | ::http::StatusCode::GATEWAY_TIMEOUT
         ) {
             return Err(HubUnreachable(self.base.clone()).into());
+        }
+        // Handle auth rejections before protocol version negotiation so 401/403 from mTLS or
+        // auth middleware are never misreported as a protocol mismatch or retried as an outage.
+        if matches!(status, ::http::StatusCode::UNAUTHORIZED | ::http::StatusCode::FORBIDDEN) {
+            let bytes = response.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+            let detail =
+                serde_json::from_slice::<RemoteError>(&bytes).map(|e| e.error).unwrap_or_else(|_| status.to_string());
+            anyhow::bail!("hub {} rejected client authentication ({status}): {detail}", self.base);
         }
         // A response in another protocol has shapes this client would misread, so stop here
         // with both versions named. A 426 carries the hub's own explanation instead.

@@ -282,6 +282,47 @@ The hub starts on demand as usual; use `briefing serve` to keep it online.
   do not sync it. For reauthorization, stop the hub and rerun `briefing enroll`. Remove
   retired devices from the Tailscale admin console.
 
+## Authenticated HTTPS hub (passkeys + mTLS)
+
+For a shared hub without Tailscale or an external authenticating proxy, Briefing can serve
+two native HTTPS listeners sharing one registry:
+
+- **Browser port** (default `8047`): HTTPS with WebAuthn passkeys and persistent `__Host-` session
+  cookies (30-day rolling, 90-day max). Serves the dashboard, briefing pages, feedback API, and
+  attachments (`private, no-store`). Never exposes `/agent/*`.
+- **Agent port** (default `8048`): HTTPS with mandatory mutual TLS against an allowlist of
+  individually approved client certificates (hot-reloaded atomically from `devices.json` with no
+  restart required; revoking a device also aborts in-flight `/wait` long-polls immediately).
+
+```sh
+# 1. On the hub machine: initialize a 395-day self-signed P-256 server cert
+briefing auth init --hostname jrh.workspace.infra.dog
+
+# 2. On each client machine (Mac uses login Keychain by default; Linux uses 0600 files):
+briefing auth client-init --name mac
+
+# 3. Approve each client's public cert on the hub over SSH:
+briefing auth device-approve --name mac - < client.pem
+
+# 4. Run the authenticated hub:
+briefing serve --auth --hostname jrh.workspace.infra.dog --port 8047 --agent-port 8048
+
+# 5. Enroll your browser passkey with a one-time pairing code:
+briefing auth pair
+```
+
+Clients point at the agent port with `[hub_tls]` in `~/.config/briefing/config.toml`:
+
+```toml
+hub = "https://jrh.workspace.infra.dog:8048"
+open = true # false on headless machines
+
+[hub_tls]
+server_cert = "~/.config/briefing/hub-server.pem"
+client_cert = "~/.config/briefing/client.pem"
+client_key = "keychain:dev.hayworks.briefing.client/mac" # or ~/.config/briefing/client.key
+```
+
 ## Hub mode (optional)
 
 This machine's own hub only helps when your browser can reach the machine the agent runs on.

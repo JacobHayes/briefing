@@ -2321,6 +2321,10 @@
         const response = await api(presentation.id + "/complete", {
           method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
         });
+        if (response.status === 401) {
+          location.assign("/auth/login?next=" + encodeURIComponent(location.pathname + location.search));
+          return;
+        }
         if (!response.ok) throw new Error("HTTP " + response.status);
         localStorage.removeItem(storageKey());
         submitted = true;
@@ -2338,6 +2342,10 @@
       if (!confirm("Cancel this briefing?")) return;
       try {
         const response = await api(presentation.id + "/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+        if (response.status === 401) {
+          location.assign("/auth/login?next=" + encodeURIComponent(location.pathname + location.search));
+          return;
+        }
         if (!response.ok) throw new Error("HTTP " + response.status);
       } catch (error) {
         // Only say "cancelled" once the server has agreed; otherwise the briefing is still open.

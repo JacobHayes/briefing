@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use briefing::auth::{AuthRuntime, AuthStore, ClientTlsConfig, DEFAULT_KEYCHAIN_SERVICE, KeySource};
 use briefing::backend::{Backend, BackendKind, Created, RemoteBackend, Site};
 use briefing::bind::{self, BindMode};
 use briefing::content::{self, Briefing};
@@ -57,6 +58,9 @@ struct Common {
     /// the hub URL locally; `serve` ignores it because the hub itself stays headless.
     #[arg(long, global = true, env = "BRIEFING_OPEN")]
     open: Option<bool>,
+    /// Client TLS settings loaded from `[hub_tls]` in config.toml.
+    #[arg(skip)]
+    hub_tls: Option<ClientTlsConfig>,
 }
 
 #[derive(Args, Clone)]
@@ -112,6 +116,15 @@ struct ServeArgs {
     /// Started by a client for this machine: a newer client may replace it.
     #[arg(long, hide = true)]
     on_demand: bool,
+    /// Run as an authenticated HTTPS hub (passkeys on the browser port, mTLS on the agent port).
+    #[arg(long, env = "BRIEFING_AUTH")]
+    auth: bool,
+    /// Hostname for the authenticated HTTPS hub (also WebAuthn Relying Party ID).
+    #[arg(long, env = "BRIEFING_HOSTNAME")]
+    hostname: Option<String>,
+    /// Port for the authenticated mTLS agent API (default 8048).
+    #[arg(long, env = "BRIEFING_AGENT_PORT")]
+    agent_port: Option<u16>,
     #[command(flatten)]
     hold: HoldArgs,
 }
@@ -140,6 +153,11 @@ enum Command {
     Serve(ServeArgs),
     /// Authorize this hub's own Tailscale device for --bind tailscale-embedded.
     Enroll,
+    /// Manage HTTPS certificates, approved mTLS devices, passkey pairing, and browser sessions.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// Wait for a briefing's feedback and print it. Prints its link first while it is open.
     Await {
         briefing_id: String,
@@ -165,6 +183,56 @@ enum Command {
         #[command(subcommand)]
         target: GuidanceTarget,
     },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Initialize the hub's self-signed HTTPS certificate and auth state directory.
+    Init {
+        /// Exact DNS hostname clients and browsers use (e.g. jrh.workspace.infra.dog).
+        #[arg(long)]
+        hostname: String,
+        /// Regenerate the server certificate even if one already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Generate a client private key and self-signed mTLS certificate for this machine.
+    ClientInit {
+        /// Human-readable device label (defaults to this machine's hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Store the private key in macOS login Keychain (default on macOS).
+        #[arg(long, conflicts_with = "file")]
+        keychain: bool,
+        /// Store the private key as a 0600 file in ~/.config/briefing/client.key.
+        #[arg(long)]
+        file: bool,
+    },
+    /// Approve a client machine's public PEM certificate (path or "-" for stdin).
+    DeviceApprove {
+        /// Human-readable name for this device (e.g. mac, jrh, burst, pa).
+        #[arg(long)]
+        name: String,
+        /// Path to the client's public PEM certificate (omit or "-" to read stdin).
+        cert: Option<String>,
+    },
+    /// List approved and revoked mTLS client devices.
+    DeviceList,
+    /// Revoke an approved mTLS client device by id, name, or fingerprint.
+    DeviceRevoke {
+        /// Device id (dev-...), name, or sha256:... fingerprint.
+        target: String,
+    },
+    /// Generate a short-lived, single-use pairing code to enroll a browser passkey.
+    Pair {
+        /// Also revoke all existing browser sessions (for recovery).
+        #[arg(long)]
+        reset: bool,
+    },
+    /// List active browser sessions.
+    Sessions,
+    /// Revoke all active browser sessions immediately.
+    RevokeSessions,
 }
 
 #[derive(Subcommand)]
@@ -207,10 +275,29 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
 /// and CLI argument. Every field is optional so an unset key leaves the higher layers untouched.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct HubTlsSettings {
+    server_cert: String,
+    client_cert: String,
+    client_key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSettings {
+    hostname: Option<String>,
+    browser_port: Option<u16>,
+    agent_port: Option<u16>,
+    bind: Option<BindMode>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Settings {
     bind: Option<BindMode>,
     hub: Option<String>,
     open: Option<bool>,
+    hub_tls: Option<HubTlsSettings>,
+    server: Option<ServerSettings>,
 }
 
 /// The per-machine settings file, or defaults when there is none. The path is `BRIEFING_CONFIG`
@@ -239,10 +326,18 @@ fn load_file_config() -> anyhow::Result<Settings> {
 impl Settings {
     /// Fill in each `common` field that neither an argument nor an environment variable supplied
     /// (clap has already resolved argument over environment into these `Option`s).
-    fn overlay(self, common: &mut Common) {
+    fn overlay(self, common: &mut Common) -> Option<ServerSettings> {
         common.bind = common.bind.or(self.bind);
         common.hub = common.hub.take().or(self.hub);
         common.open = common.open.or(self.open);
+        if let Some(tls) = self.hub_tls {
+            common.hub_tls = Some(ClientTlsConfig {
+                server_cert: briefing::auth::expand_tilde(&tls.server_cert),
+                client_cert: briefing::auth::expand_tilde(&tls.client_cert),
+                client_key: KeySource::parse(&tls.client_key),
+            });
+        }
+        self.server
     }
 }
 
@@ -266,7 +361,7 @@ impl Common {
 /// this machine's `open` preference.
 fn backend(common: &Common) -> anyhow::Result<Backend> {
     let kind = match &common.hub {
-        Some(hub) => BackendKind::Remote(RemoteBackend::new(hub)?),
+        Some(hub) => BackendKind::Remote(RemoteBackend::new_with_tls(hub, common.hub_tls.as_ref())?),
         // Only settings this client was given: a hub it starts otherwise reuses the last one's.
         None => BackendKind::Local(LocalHub::new(state_dir()?, common.bind, common.port)),
     };
@@ -439,6 +534,188 @@ fn mcp_router(site: &Arc<Site>, hold: &HoldArgs) -> axum::Router<Arc<Site>> {
     axum::Router::new().nest_service("/mcp", service)
 }
 
+async fn serve_authenticated(
+    common: &Common,
+    args: ServeArgs,
+    server_cfg: Option<ServerSettings>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!args.mcp, "--mcp is not supported with --auth; use stdio MCP via `briefing mcp`");
+    anyhow::ensure!(!args.on_demand, "--on-demand is not supported with --auth; run as a supervised service");
+    let dir = state_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let Some(_lock) = HubLock::acquire(&dir).await? else {
+        anyhow::bail!("another hub already owns {}", dir.display());
+    };
+    let store = Store::open(&dir).map_err(|error| anyhow::anyhow!("state directory {}: {error}", dir.display()))?;
+    let hub = Arc::new(Hub::new(HubConfig {
+        finished_ttl: args.finished_ttl,
+        active_ttl: args.active_ttl,
+        store: Some(store),
+    }));
+    let hostname = args
+        .hostname
+        .or_else(|| server_cfg.as_ref().and_then(|s| s.hostname.clone()))
+        .ok_or_else(|| anyhow::anyhow!("--hostname (or [server].hostname in config.toml) is required for --auth"))?;
+    let browser_port = common.port.or_else(|| server_cfg.as_ref().and_then(|s| s.browser_port)).unwrap_or(8047);
+    let agent_port = args.agent_port.or_else(|| server_cfg.as_ref().and_then(|s| s.agent_port)).unwrap_or(8048);
+    let bind_ip = match common.bind.or_else(|| server_cfg.as_ref().and_then(|s| s.bind)) {
+        Some(BindMode::Ip(ip)) => ip,
+        Some(BindMode::Local) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        Some(other) => anyhow::bail!("--auth requires an explicit IP or local bind, not {other}"),
+        None => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+    };
+    let auth_store = AuthStore::new(&dir);
+    let browser_origin = format!("https://{hostname}:{browser_port}");
+    let auth = AuthRuntime::new(auth_store, &hostname, &browser_origin)?;
+    let (site, running, agent_addr) =
+        Site::start_authenticated(hub, auth, bind_ip, &hostname, browser_port, agent_port).await?;
+    eprintln!("briefing authenticated hub listening:");
+    eprintln!(
+        "  browser (HTTPS + passkey): https://{hostname}:{} (bound {})",
+        running.local_addr.port(),
+        running.local_addr
+    );
+    eprintln!("  agent   (HTTPS + mTLS):    https://{hostname}:{} (bound {agent_addr})", agent_addr.port());
+    eprintln!("  records: {}", dir.display());
+    let _ = &site;
+    tokio::select! {
+        _ = shutdown_signal() => eprintln!("shutting down"),
+        _ = idle(&site.hub, args.idle_exit) => eprintln!("nothing open; shutting down"),
+    }
+    running.stop().await;
+    Ok(())
+}
+
+fn run_auth(command: AuthCommand, server_cfg: Option<ServerSettings>) -> anyhow::Result<i32> {
+    match command {
+        AuthCommand::Init { hostname, force } => {
+            let dir = state_dir()?;
+            Store::open(&dir)?;
+            let store = AuthStore::new(&dir);
+            let fp = store.init(&hostname, force)?;
+            println!("Initialized authenticated hub for {hostname}");
+            println!("  server cert: {}", store.server_cert_path().display());
+            println!("  fingerprint: {fp}");
+            println!();
+            println!("Next steps:");
+            println!("  1. Copy {} to your Mac and each client machine.", store.server_cert_path().display());
+            println!("  2. On macOS, trust only this server cert for browser HTTPS:");
+            println!(
+                "     security add-trusted-cert -r trustAsRoot -k ~/Library/Keychains/login.keychain-db <server.pem>"
+            );
+            println!("  3. On each client machine, run: briefing auth client-init");
+            println!(
+                "  4. Approve each client's public cert here: briefing auth device-approve --name <name> <client.pem>"
+            );
+            println!("  5. Run `briefing auth pair` to enroll your browser passkey.");
+            Ok(0)
+        }
+        AuthCommand::ClientInit { name, keychain, file } => {
+            let label =
+                name.unwrap_or_else(|| briefing::backend::hostname().split('.').next().unwrap_or("client").to_string());
+            let config_dir = Store::xdg_base("XDG_CONFIG_HOME", ".config")
+                .ok_or_else(|| anyhow::anyhow!("cannot determine config directory"))?
+                .join("briefing");
+            briefing::auth::ensure_private_dir(&config_dir)?;
+            let cert_path = config_dir.join("client.pem");
+            let use_keychain = if file { false } else { keychain || cfg!(target_os = "macos") };
+            let key_source = if use_keychain {
+                KeySource::Keychain { service: DEFAULT_KEYCHAIN_SERVICE.to_string(), account: label.clone() }
+            } else {
+                KeySource::File(config_dir.join("client.key"))
+            };
+            let (cert_pem, key_pem) = briefing::auth::generate_client_cert(&label)?;
+            let fp = briefing::auth::fingerprint_pem(&cert_pem)?;
+            key_source.save_pem(&key_pem)?;
+            briefing::auth::write_private_atomic(&cert_path, cert_pem.as_bytes())?;
+            println!("Generated client identity {label:?}");
+            println!("  client cert: {}", cert_path.display());
+            println!("  client key:  {}", key_source.spec());
+            println!("  fingerprint: {fp}");
+            println!();
+            println!("Approve this device on the hub:");
+            println!("  briefing auth device-approve --name {label} - < {}", cert_path.display());
+            println!();
+            println!("Add to ~/.config/briefing/config.toml:");
+            println!("  [hub_tls]");
+            println!("  server_cert = \"{}\"", config_dir.join("hub-server.pem").display());
+            println!("  client_cert = \"{}\"", cert_path.display());
+            println!("  client_key  = \"{}\"", key_source.spec());
+            Ok(0)
+        }
+        AuthCommand::DeviceApprove { name, cert } => {
+            let dir = state_dir()?;
+            let store = AuthStore::new(&dir);
+            let mut pem = String::new();
+            match cert.as_deref() {
+                Some(path) if path != "-" => pem = std::fs::read_to_string(path)?,
+                _ => {
+                    std::io::stdin().read_to_string(&mut pem)?;
+                }
+            }
+            let record = store.approve_device(&name, &pem)?;
+            println!("Approved device {} ({}) {}", record.id, record.name, record.fingerprint);
+            Ok(0)
+        }
+        AuthCommand::DeviceList => {
+            let dir = state_dir()?;
+            let store = AuthStore::new(&dir);
+            let devices = store.load_devices()?;
+            if devices.is_empty() {
+                println!("no devices registered");
+            } else {
+                for d in devices {
+                    let status = if d.is_active() { "active" } else { "revoked" };
+                    println!("{:<14} {:<16} {:<8} {}", d.id, d.name, status, d.fingerprint);
+                }
+            }
+            Ok(0)
+        }
+        AuthCommand::DeviceRevoke { target } => {
+            let dir = state_dir()?;
+            let store = AuthStore::new(&dir);
+            match store.revoke_device(&target)? {
+                Some(d) => println!("Revoked device {} ({}) {}", d.id, d.name, d.fingerprint),
+                None => anyhow::bail!("no active device matching {target:?}"),
+            }
+            Ok(0)
+        }
+        AuthCommand::Pair { reset } => {
+            let dir = state_dir()?;
+            let store = AuthStore::new(&dir);
+            let (code, expires_at) = store.create_pairing(reset)?;
+            let ttl_mins = expires_at.saturating_sub(briefing::auth::now_secs()) / 60;
+            println!("One-time passkey pairing code (valid for ~{ttl_mins}m): {code}");
+            if let Some(host) = server_cfg.as_ref().and_then(|s| s.hostname.as_deref()) {
+                let port = server_cfg.as_ref().and_then(|s| s.browser_port).unwrap_or(8047);
+                println!("Open in your browser: https://{host}:{port}/auth/register");
+            }
+            if reset {
+                println!("Existing browser sessions were revoked.");
+            }
+            Ok(0)
+        }
+        AuthCommand::Sessions => {
+            let dir = state_dir()?;
+            let store = AuthStore::new(&dir);
+            let now = briefing::auth::now_secs();
+            let sessions: Vec<_> = store.load_sessions()?.into_iter().filter(|s| s.is_valid(now)).collect();
+            println!("{} active browser session(s)", sessions.len());
+            for s in sessions {
+                println!("  {}...  expires_in={}d", &s.id_hash[..12], s.expires_at.saturating_sub(now) / 86_400);
+            }
+            Ok(0)
+        }
+        AuthCommand::RevokeSessions => {
+            let dir = state_dir()?;
+            let store = AuthStore::new(&dir);
+            let n = store.revoke_all_sessions()?;
+            println!("Revoked {n} browser session(s)");
+            Ok(0)
+        }
+    }
+}
+
 async fn serve(common: &Common, args: ServeArgs) -> anyhow::Result<()> {
     // A hub owns its state dir: without one there is nothing to own, so no memory-only fallback.
     let dir = state_dir()?;
@@ -590,7 +867,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<i32> {
     let open_requested = cli.common.open == Some(true);
     // The config file sits below the argument/environment layers, filling only their holes.
     let settings = load_file_config()?;
-    settings.overlay(&mut cli.common);
+    let server_cfg = settings.overlay(&mut cli.common);
 
     match cli.command {
         Command::Present { file, args } => {
@@ -613,11 +890,16 @@ async fn run(mut cli: Cli) -> anyhow::Result<i32> {
             eprintln!("Authorized embedded Tailscale device at {}. Use --bind tailscale-embedded.", node.ip);
             Ok(0)
         }
+        Command::Auth { command } => run_auth(command, server_cfg),
         Command::Serve(args) => {
             if open_requested {
                 tracing::warn!("--open/BRIEFING_OPEN is ignored by `serve`: a hub never opens a browser itself");
             }
-            serve(&cli.common, args).await?;
+            if args.auth {
+                serve_authenticated(&cli.common, args, server_cfg).await?;
+            } else {
+                serve(&cli.common, args).await?;
+            }
             Ok(0)
         }
         Command::Await { briefing_id, wait } => {
@@ -744,16 +1026,23 @@ mod tests {
 
     /// A `Common` with everything unset, as clap leaves it before the file overlay.
     fn bare_common() -> Common {
-        Common { hub: None, port: None, bind: None, open: None }
+        Common { hub: None, port: None, bind: None, open: None, hub_tls: None }
     }
 
     #[test]
     fn overlay_fills_only_unset_fields() {
         // A file value wins only where clap left the field unset; an argument/env value stands.
         // Every field is set on both layers so a forgotten `overlay` line cannot hide here.
-        let mut common = Common { bind: Some(BindMode::TailscaleHost), open: Some(true), hub: None, port: None };
-        Settings { bind: Some(BindMode::Local), hub: Some("https://hub.example".into()), open: Some(false) }
-            .overlay(&mut common);
+        let mut common =
+            Common { bind: Some(BindMode::TailscaleHost), open: Some(true), hub: None, port: None, hub_tls: None };
+        Settings {
+            bind: Some(BindMode::Local),
+            hub: Some("https://hub.example".into()),
+            open: Some(false),
+            hub_tls: None,
+            server: None,
+        }
+        .overlay(&mut common);
         assert_eq!(common.bind, Some(BindMode::TailscaleHost)); // set on CLI, file ignored
         assert!(common.open_browser()); // set on CLI, file ignored
         assert_eq!(common.hub.as_deref(), Some("https://hub.example")); // filled from file
