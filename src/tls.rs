@@ -1,4 +1,4 @@
-//! hyper-rustls and reqwest are built without a bundled TLS provider (no aws-lc / cmake).
+//! Select ring explicitly: embedded Tailscale also brings in the aws-lc provider.
 
 /// Install ring as the process-wide rustls crypto provider. Safe to call repeatedly: a
 /// second install is refused and the error ignored.

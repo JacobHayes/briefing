@@ -44,6 +44,20 @@ fn exits(pid: u32) -> bool {
     false
 }
 
+#[test]
+fn embedded_never_enrolls_or_falls_back_in_the_background() {
+    let machine = Machine::new();
+    let run = || machine.command().args(["status", "--bind", "tailscale-embedded"]).output().unwrap();
+    let missing = run();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("briefing enroll"));
+    assert!(!machine.state.path().join(".tailscale").exists());
+    status(&machine);
+    let mismatch = run();
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("already running with bind local"));
+}
+
 #[tokio::test]
 async fn a_second_hub_cannot_own_the_same_state_dir() {
     let machine = Machine::new();

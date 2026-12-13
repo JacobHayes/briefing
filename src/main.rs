@@ -1,3 +1,5 @@
+mod embedded;
+
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,7 +49,7 @@ struct Common {
         env = "BRIEFING_BIND",
         global = true,
         value_name = "MODE_OR_IP",
-        help = format!("Where to listen: {}. Explicit addresses never fall back", bind::ACCEPTED)
+        help = format!("Where to listen: {}. tailscale-host uses the system interface; tailscale-embedded uses a separate device (run briefing enroll). Only auto falls back", bind::ACCEPTED)
     )]
     bind: Option<BindMode>,
     /// Open new briefings in this machine's system browser (`--open false` to suppress). Left
@@ -136,6 +138,8 @@ enum Command {
     },
     /// Run a long-lived hub: browser pages, an agent API, and optionally MCP over HTTP.
     Serve(ServeArgs),
+    /// Authorize this hub's own Tailscale device for --bind tailscale-embedded.
+    Enroll,
     /// Wait for a briefing's feedback and print it. Prints its link first while it is open.
     Await {
         briefing_id: String,
@@ -177,6 +181,10 @@ enum GuidanceTarget {
 
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_env("BRIEFING_LOG").unwrap_or_else(|_| "warn".into());
+    // Upstream logs interactive login URLs, including in unattended serve processes.
+    let filter = filter
+        .add_directive("ts_runtime::control_runner=off".parse().unwrap())
+        .add_directive("ts_control::client::register=off".parse().unwrap());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 }
 
@@ -434,32 +442,40 @@ fn mcp_router(site: &Arc<Site>, hold: &HoldArgs) -> axum::Router<Arc<Site>> {
 async fn serve(common: &Common, args: ServeArgs) -> anyhow::Result<()> {
     // A hub owns its state dir: without one there is nothing to own, so no memory-only fallback.
     let dir = state_dir()?;
-    let store = Store::open(&dir).map_err(|error| anyhow::anyhow!("state directory {}: {error}", dir.display()))?;
+    std::fs::create_dir_all(&dir)?;
     // Held until this function returns, so no other hub loads, sweeps, or writes these records.
     let Some(_lock) = HubLock::acquire(&dir).await? else {
         let owner = HubFile::read(&dir).map(|file| format!(" at {} (pid {})", file.origin, file.pid));
         anyhow::bail!("another hub already owns {}{}", dir.display(), owner.unwrap_or_default());
     };
+    let store = Store::open(&dir).map_err(|error| anyhow::anyhow!("state directory {}: {error}", dir.display()))?;
     let hub = Arc::new(Hub::new(HubConfig {
         finished_ttl: args.finished_ttl,
         active_ttl: args.active_ttl,
         store: Some(store),
     }));
     let bind = common.bind_mode();
-    let preferred = bind.target().await?;
-    let fallback = bind.fallback(&preferred);
-    let start = |target| {
-        Site::start(hub.clone(), target, common.port(), args.public_origin.clone(), |site| {
-            args.mcp.then(|| mcp_router(site, &args.hold))
-        })
-    };
-    let (site, running) = match (start(preferred).await, fallback) {
-        (Ok(started), _) => started,
-        (Err(error), Some(fallback)) => {
-            tracing::warn!(%error, "falling back to loopback");
-            start(fallback).await?
+    let mcp = |site: &Arc<Site>| args.mcp.then(|| mcp_router(site, &args.hold));
+    let node;
+    let (site, running) = if bind == BindMode::TailscaleEmbedded {
+        anyhow::ensure!(
+            args.public_origin.is_none(),
+            "remove --public-origin / BRIEFING_PUBLIC_ORIGIN for tailscale-embedded"
+        );
+        node = embedded::Node::connect(&dir, false).await?;
+        Site::start_embedded(hub, node.listen(common.port()).await?, mcp).await?
+    } else {
+        let preferred = bind.target().await?;
+        let fallback = bind.fallback(&preferred);
+        let start = |target| Site::start(hub.clone(), target, common.port(), args.public_origin.clone(), mcp);
+        match (start(preferred).await, fallback) {
+            (Ok(started), _) => started,
+            (Err(error), Some(fallback)) => {
+                tracing::warn!(%error, "falling back to loopback");
+                start(fallback).await?
+            }
+            (Err(error), None) => return Err(error),
         }
-        (Err(error), None) => return Err(error),
     };
     let origin = &site.config.public_origin;
     eprintln!("briefing hub listening on {} ({})", running.local_addr, site.target.label);
@@ -476,7 +492,7 @@ async fn serve(common: &Common, args: ServeArgs) -> anyhow::Result<()> {
     let identity = local_hub::identity();
     let port = running.local_addr.port();
     let file = HubFile {
-        origin: briefing::http::origin_for(site.target.host, port),
+        origin: format!("http://{}", running.client_addr),
         pid: std::process::id(),
         version: env!("BRIEFING_VERSION").into(),
         on_demand: args.on_demand,
@@ -584,6 +600,17 @@ async fn run(mut cli: Cli) -> anyhow::Result<i32> {
         Command::Demo { args } => present(&cli.common, content::demo(), None, &args).await,
         Command::Mcp { hold } => {
             run_mcp_stdio(&cli.common, hold).await?;
+            Ok(0)
+        }
+        Command::Enroll => {
+            let dir = state_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let Some(_lock) = HubLock::acquire(&dir).await? else {
+                anyhow::bail!("stop the running hub before enrolling this device");
+            };
+            Store::open(&dir)?;
+            let node = embedded::Node::connect(&dir, true).await?;
+            eprintln!("Authorized embedded Tailscale device at {}. Use --bind tailscale-embedded.", node.ip);
             Ok(0)
         }
         Command::Serve(args) => {
@@ -724,10 +751,10 @@ mod tests {
     fn overlay_fills_only_unset_fields() {
         // A file value wins only where clap left the field unset; an argument/env value stands.
         // Every field is set on both layers so a forgotten `overlay` line cannot hide here.
-        let mut common = Common { bind: Some(BindMode::Tailscale), open: Some(true), hub: None, port: None };
+        let mut common = Common { bind: Some(BindMode::TailscaleHost), open: Some(true), hub: None, port: None };
         Settings { bind: Some(BindMode::Local), hub: Some("https://hub.example".into()), open: Some(false) }
             .overlay(&mut common);
-        assert_eq!(common.bind, Some(BindMode::Tailscale)); // set on CLI, file ignored
+        assert_eq!(common.bind, Some(BindMode::TailscaleHost)); // set on CLI, file ignored
         assert!(common.open_browser()); // set on CLI, file ignored
         assert_eq!(common.hub.as_deref(), Some("https://hub.example")); // filled from file
 

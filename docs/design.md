@@ -122,8 +122,16 @@ than silently reverting to behavior the user did not select. Invalid environment
 fail in clap even when a CLI flag would override them.
 
 `bind` shares one parser across file/env/CLI (`BindMode::from_str` in `src/bind.rs`): `auto`,
-`local`, `tailscale`, or a literal IPv4/IPv6 address without a port or zone identifier. Explicit
-IPs never fall back and report scope `explicit`, without implying network trust.
+`local`, `tailscale-host`, `tailscale-embedded`, or a literal IPv4/IPv6 address without a port or zone
+identifier. Only `auto` falls back, from the host Tailscale address to loopback. Literal IPs
+report scope `explicit`, without implying network trust. Both Tailscale modes report `tailnet`.
+
+`tailscale-host` binds the OS interface. `tailscale-embedded` owns a userspace node for the
+lifetime of the hub lock. Only `briefing enroll` creates its identity or shows an approval URL.
+The node’s TCP listener is not an OS interface, so the hub also binds an ephemeral loopback
+socket for local clients. Both serve one registry. The discovery file points to loopback,
+but the advertised port and generated links belong to the embedded node. No reverse-proxy
+origin is accepted in this mode. Stop serving before shutting down the device.
 
 `open` is per-machine rather than per-command, so the layers resolve it once. Opening is a
 client concern: `Backend::create` in `src/backend.rs` opens the URL on the creating process's

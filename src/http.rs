@@ -638,6 +638,8 @@ pub fn router(site: Arc<Site>, mcp: Option<Router<Arc<Site>>>) -> Router {
 
 pub struct RunningServer {
     pub local_addr: SocketAddr,
+    /// Address reachable by clients on this machine, even without a host tailnet interface.
+    pub client_addr: SocketAddr,
     pub shutdown: CancellationToken,
     pub task: tokio::task::JoinHandle<()>,
     background: Vec<tokio::task::JoinHandle<()>>,
@@ -664,17 +666,27 @@ pub async fn bind(host: IpAddr, port: u16) -> std::io::Result<tokio::net::TcpLis
 }
 
 /// Serve `router` on an already-bound listener until the returned token is cancelled.
-pub fn serve_listener(router: Router, listener: tokio::net::TcpListener) -> std::io::Result<RunningServer> {
+pub fn serve_listener(
+    router: Router,
+    listener: impl axum::serve::Listener<Addr = SocketAddr>,
+) -> std::io::Result<RunningServer> {
     let local_addr = listener.local_addr()?;
     let shutdown = CancellationToken::new();
-    let signal = shutdown.clone();
-    let task = tokio::spawn(async move {
+    let task = serve_task(router, listener, shutdown.clone());
+    Ok(RunningServer { local_addr, client_addr: local_addr, shutdown, task, background: Vec::new() })
+}
+
+pub(crate) fn serve_task(
+    router: Router,
+    listener: impl axum::serve::Listener<Addr = SocketAddr>,
+    signal: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let server = axum::serve(listener, router).with_graceful_shutdown(async move { signal.cancelled().await });
         if let Err(error) = server.await {
             tracing::error!(%error, "briefing http server stopped");
         }
-    });
-    Ok(RunningServer { local_addr, shutdown, task, background: Vec::new() })
+    })
 }
 
 pub fn origin_for(public_host: IpAddr, port: u16) -> String {

@@ -12,15 +12,16 @@ pub enum BindMode {
     Auto,
     /// 127.0.0.1 only.
     Local,
-    /// The Tailscale address, or fail: never serve on loopback (for a headless box where a
-    /// loopback link would be useless).
-    Tailscale,
+    /// Use the host's existing Tailscale interface.
+    TailscaleHost,
+    /// Run a separate userspace Tailscale node, not an OS socket.
+    TailscaleEmbedded,
     /// An explicitly selected literal IP address, or fail: never fall back.
     Ip(IpAddr),
 }
 
 /// The values every bind surface accepts, so `--help` and a parse error cannot drift apart.
-pub const ACCEPTED: &str = "auto, local, tailscale, or a literal IPv4/IPv6 address (no port)";
+pub const ACCEPTED: &str = "auto, local, tailscale-host, tailscale-embedded, or a literal IPv4/IPv6 address (no port)";
 
 /// One parser behind every surface: the `--bind` flag, `BRIEFING_BIND`, and `config.toml`.
 impl FromStr for BindMode {
@@ -30,7 +31,8 @@ impl FromStr for BindMode {
         match value {
             "auto" => Ok(Self::Auto),
             "local" => Ok(Self::Local),
-            "tailscale" => Ok(Self::Tailscale),
+            "tailscale-host" => Ok(Self::TailscaleHost),
+            "tailscale-embedded" => Ok(Self::TailscaleEmbedded),
             _ => value.parse().map(Self::Ip).map_err(|_| format!("invalid bind value {value:?}: expected {ACCEPTED}")),
         }
     }
@@ -42,7 +44,8 @@ impl std::fmt::Display for BindMode {
         match self {
             Self::Auto => f.write_str("auto"),
             Self::Local => f.write_str("local"),
-            Self::Tailscale => f.write_str("tailscale"),
+            Self::TailscaleHost => f.write_str("tailscale-host"),
+            Self::TailscaleEmbedded => f.write_str("tailscale-embedded"),
             Self::Ip(ip) => write!(f, "{ip}"),
         }
     }
@@ -62,8 +65,9 @@ impl BindMode {
             // The only mode that asked for the best address available rather than a specific one.
             BindMode::Auto => Ok(tailscale::detect().await.unwrap_or_else(|reason| BindTarget::local(Some(reason)))),
             BindMode::Ip(ip) => Ok(BindTarget::explicit(ip)),
-            BindMode::Tailscale => {
-                tailscale::detect().await.map_err(|reason| anyhow::anyhow!("bind tailscale: {reason}"))
+            BindMode::TailscaleEmbedded => anyhow::bail!("embedded Tailscale has no host interface"),
+            BindMode::TailscaleHost => {
+                tailscale::detect().await.map_err(|reason| anyhow::anyhow!("bind tailscale-host: {reason}"))
             }
         }
     }
@@ -158,7 +162,8 @@ mod tests {
     fn named_modes_and_literal_addresses_parse() {
         assert_eq!("auto".parse(), Ok(BindMode::Auto));
         assert_eq!("local".parse(), Ok(BindMode::Local));
-        assert_eq!("tailscale".parse(), Ok(BindMode::Tailscale));
+        assert_eq!("tailscale-host".parse(), Ok(BindMode::TailscaleHost));
+        assert_eq!("tailscale-embedded".parse(), Ok(BindMode::TailscaleEmbedded));
         for literal in [
             "192.0.2.10",
             "127.0.0.1",
@@ -174,7 +179,7 @@ mod tests {
             assert_eq!(from_toml(literal).unwrap(), expected, "{literal}");
             assert_eq!(expected.to_string().parse(), Ok(expected), "{literal} displays as itself");
         }
-        for mode in [BindMode::Auto, BindMode::Local, BindMode::Tailscale] {
+        for mode in [BindMode::Auto, BindMode::Local, BindMode::TailscaleHost, BindMode::TailscaleEmbedded] {
             assert_eq!(mode.to_string().parse(), Ok(mode));
         }
     }
@@ -184,6 +189,7 @@ mod tests {
         for value in [
             "",
             "AUTO",
+            "tailscale",
             "localhost",
             "briefings.example",
             "127.0.0.1:7789",

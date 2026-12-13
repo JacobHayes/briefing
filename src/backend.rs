@@ -73,6 +73,39 @@ impl Site {
         let listener = http::bind(target.host, port)
             .await
             .map_err(|error| anyhow::anyhow!("{} bind failed: {error}", target.label))?;
+        Self::serve(hub, target, listener, public_origin, mcp)
+    }
+
+    /// An embedded listener is invisible to the OS. Give local clients a private loopback
+    /// endpoint for the same hub, but always generate links for the tailnet address.
+    pub async fn start_embedded(
+        hub: Arc<Hub>,
+        listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
+        mcp: impl FnOnce(&Arc<Site>) -> Option<Router<Arc<Site>>>,
+    ) -> anyhow::Result<(Arc<Site>, RunningServer)> {
+        let target = BindTarget::tailnet(listener.local_addr()?.ip(), None);
+        let local = BindTarget::local(None);
+        let clients = http::bind(local.host, 0).await?;
+        let addr = clients.local_addr()?;
+        let (site, mut running) = Self::serve(hub, target, listener, None, mcp)?;
+        let private = Arc::new(Site {
+            hub: site.hub.clone(),
+            config: HttpConfig::new(site.config.public_origin.clone(), local.host),
+            target: local,
+            scope: Scope::Tailnet,
+        });
+        running.client_addr = addr;
+        let task = http::serve_task(http::router(private, None), clients, running.shutdown.clone());
+        Ok((site, running.with_background_task(task)))
+    }
+
+    fn serve(
+        hub: Arc<Hub>,
+        target: BindTarget,
+        listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
+        public_origin: Option<String>,
+        mcp: impl FnOnce(&Arc<Site>) -> Option<Router<Arc<Site>>>,
+    ) -> anyhow::Result<(Arc<Site>, RunningServer)> {
         let port = listener.local_addr()?.port();
         let scope = if public_origin.is_some() { Scope::Hub } else { target.scope };
         let public_origin = public_origin

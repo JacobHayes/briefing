@@ -24,9 +24,9 @@ if you already submitted, or keeps waiting on the same link, with your draft int
 
 ## Headless box, browser elsewhere
 
-The box's own hub, which the first briefing starts in the background, binds to its Tailscale
-address when Tailscale is running, and the model shows you the link, so opening it from a
-laptop or phone on the tailnet just works.
+The first briefing starts the box's hub in the background. Use `tailscale-host` to require
+the box's existing Tailscale interface, or [enroll Briefing itself](../README.md#embedded-tailscale)
+and use `tailscale-embedded`. Open the generated link on an authorized laptop or phone.
 
 ## Remote sessions (Claude Code web, another machine)
 

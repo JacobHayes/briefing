@@ -189,14 +189,25 @@ impl LocalHub {
     /// The hub's origin, starting it first if nothing answers. A hub that a client started
     /// and that is older than this one is replaced, so the hub is never behind its clients.
     pub async fn origin(&self) -> anyhow::Result<String> {
+        let file = self.ensure_running().await?;
+        if let Some(requested) = self.bind
+            && requested != BindMode::Auto
+            && requested.to_string() != file.bind
+        {
+            anyhow::bail!("hub already running with bind {}; stop it before using {requested}", file.bind);
+        }
+        self.warn_if_unlike(&file);
+        Ok(file.origin)
+    }
+
+    async fn ensure_running(&self) -> anyhow::Result<HubFile> {
         if let Some(file) = running(&self.dir).await {
             if !(file.on_demand && older(&file.version, env!("BRIEFING_VERSION"))) {
-                self.warn_if_unlike(&file);
-                return Ok(file.origin);
+                return Ok(file);
             }
             if let Err(error) = self.replace(&file).await {
                 tracing::warn!(error = format!("{error:#}"), "could not replace this machine's older hub; using it");
-                return Ok(file.origin);
+                return Ok(file);
             }
         }
         self.start().await
@@ -226,7 +237,7 @@ impl LocalHub {
         (bind.unwrap_or_else(|| BindMode::default().to_string()), port.unwrap_or(DEFAULT_PORT))
     }
 
-    async fn start(&self) -> anyhow::Result<String> {
+    async fn start(&self) -> anyhow::Result<HubFile> {
         std::fs::create_dir_all(&self.dir)?;
         let (bind, port) = self.settings();
         let log_path = self.dir.join(LOG);
@@ -244,17 +255,19 @@ impl LocalHub {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.spawn()?;
-        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        let wait =
+            if bind == BindMode::TailscaleEmbedded.to_string() { Duration::from_secs(70) } else { START_TIMEOUT };
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
             if let Some(file) = running(&self.dir).await {
                 // Reap it whenever it exits, so a long-lived client leaves no zombie.
                 std::thread::spawn(move || child.wait());
-                return Ok(file.origin);
+                return Ok(file);
             }
             if let Some(status) = child.try_wait()? {
                 // Another client may have started a hub first; this one lost the lock or port.
                 if let Some(file) = running(&self.dir).await {
-                    return Ok(file.origin);
+                    return Ok(file);
                 }
                 let last = std::fs::read_to_string(&log_path).unwrap_or_default();
                 let last = last.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").to_string();
@@ -267,7 +280,7 @@ impl LocalHub {
                 // Do not leave a half-started hub behind, or its zombie.
                 let _ = child.kill();
                 let _ = child.wait();
-                anyhow::bail!("this machine's hub did not start within {START_TIMEOUT:?}; see {}", log_path.display());
+                anyhow::bail!("this machine's hub did not start within {wait:?}; see {}", log_path.display());
             }
             tokio::time::sleep(POLL).await;
         }
@@ -341,8 +354,8 @@ mod tests {
         assert_eq!(fresh.settings(), ("auto".into(), DEFAULT_PORT));
         file(9001).write(dir.path()).unwrap();
         assert_eq!(fresh.settings(), ("local".into(), 9001), "the last hub's settings come back");
-        let explicit = LocalHub::new(dir.path().into(), Some(BindMode::Tailscale), Some(9002));
-        assert_eq!(explicit.settings(), ("tailscale".into(), 9002), "explicit settings win");
+        let explicit = LocalHub::new(dir.path().into(), Some(BindMode::TailscaleHost), Some(9002));
+        assert_eq!(explicit.settings(), ("tailscale-host".into(), 9002), "explicit settings win");
     }
 
     #[test]

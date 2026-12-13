@@ -213,7 +213,7 @@ pending after `--wait-seconds`), 130 interrupted, 1 on errors.
 
 | Flag / env | Meaning |
 |---|---|
-| `--bind auto\|local\|tailscale\|IP` (`BRIEFING_BIND`) | Where the server listens: `auto` prefers Tailscale, otherwise loopback; `local` uses `127.0.0.1`; `tailscale` and literal IPv4/IPv6 addresses fail instead of falling back |
+| `--bind MODE_OR_IP` (`BRIEFING_BIND`) | Where this machine’s hub listens. See [Choosing a hub](#choosing-a-hub). Only `auto` falls back. |
 | `--open true\|false` (`BRIEFING_OPEN`) | Whether this client opens new briefings in the local browser, including hub-created briefings. `serve` ignores it because the hub process stays headless |
 | `--hub URL` (`BRIEFING_HUB`) | Use this hub instead of this machine's own |
 | `--port N` (`BRIEFING_PORT`) | Port this machine's hub listens on (default 7789) |
@@ -228,8 +228,8 @@ Briefing always reads `$XDG_CONFIG_HOME/briefing/config.toml` (default
 command-line arguments. For example,
 
 ```toml
-bind = "local"                    # auto | local | tailscale | literal IPv4/IPv6 address
-hub = "https://briefings.example" # use a remote hub instead of this machine's own
+bind = "local"                    # serve on this machine only
+# hub = "https://briefings.example" # instead, use a remote hub (bind does not apply)
 open = false                      # do not open the system browser from this client
 ```
 
@@ -243,6 +243,44 @@ fail before CLI overrides apply.
 Set `BRIEFING_CONFIG` to use another file; an explicitly selected file must exist. Settings that are
 per client rather than per machine (such as `--hold`) stay argument/environment only, so each MCP
 client's launcher can set its own.
+
+## Choosing a hub
+
+| Where is your browser? | Setting | What happens |
+|---|---|---|
+| Same machine only | `bind = "local"` | Listen on loopback. |
+| Same machine or tailnet | `bind = "auto"` (default) | Try the host’s existing Tailscale interface, otherwise loopback. Never enroll a device. |
+| On your tailnet, and this host already runs Tailscale | `bind = "tailscale-host"` | Require the host’s Tailscale address and identity. |
+| On your tailnet, but Briefing needs its own identity | `bind = "tailscale-embedded"` | Use a separate device built into Briefing, without installing a system daemon. |
+| You already have a shared server | `hub = "https://briefings.example"` | Clients send briefings and attachments to that server instead of starting a local hub. |
+| Behind your own proxy | `bind = "127.0.0.1"` or another literal IP | Set the [public origin](#behind-a-reverse-proxy) on the server. |
+
+The former `tailscale` setting is now `tailscale-host`. Stop a running hub before changing its bind mode.
+If you use an explicit bind, Briefing will not reuse a hub running in another mode.
+
+### Embedded Tailscale
+
+On a machine authorized to join your tailnet, run **`briefing enroll`** and approve the
+device in your browser. This requests the name `briefing-<hostname>`. Then set
+`~/.config/briefing/config.toml` on that machine:
+
+```toml
+bind = "tailscale-embedded"
+open = false
+```
+
+Remove any `hub`, `BRIEFING_HUB` or `BRIEFING_PUBLIC_ORIGIN` override. Run `briefing demo`
+and open its `http://100.…:7789/…` link from an allowed tailnet device. Use a nonzero
+`--port` to change the tailnet port. No workspace port forwarding is required.
+The hub starts on demand as usual; use `briefing serve` to keep it online.
+
+- Restrict tailnet access to trusted devices **before** sharing real content. The hub does
+  not authenticate individual viewers. Local processes can also reach the hub over loopback.
+- The node uses [tailscale-rs](https://github.com/tailscale/tailscale-rs), an experimental,
+  unaudited library. Traffic crosses the tailnet over WireGuard, not browser HTTPS.
+- Each state directory owns one identity. Keep its private `.tailscale` file on that machine;
+  do not sync it. For reauthorization, stop the hub and rerun `briefing enroll`. Remove
+  retired devices from the Tailscale admin console.
 
 ## Hub mode (optional)
 
@@ -332,8 +370,8 @@ by every push to `main` once its CI passes. The release build sets `BRIEFING_VER
 `build.rs` bakes into `briefing --version`; other
 builds report the Cargo version with a `-dev` suffix. The workflow files
 carry the details. Fresh releases can be hidden by mise's `minimum_release_age` for a while;
-`MISE_MINIMUM_RELEASE_AGE=0` overrides. TLS is rustls + ring with bundled webpki roots, so no
-platform SDKs are needed to cross-compile.
+`MISE_MINIMUM_RELEASE_AGE=0` overrides. Briefing selects ring for rustls; the embedded
+Tailscale dependency also builds AWS-LC.
 
 Tests cover validation, the hub state machine, the on-disk store, drafts, host/origin checks,
 the full HTTP flow, a hub restart that keeps its briefings and links, and the MCP server driven

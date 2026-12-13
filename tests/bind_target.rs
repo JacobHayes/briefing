@@ -28,6 +28,36 @@ async fn bind_target_literals_are_exact_and_not_assumed_private() {
     }
 }
 
+#[tokio::test]
+async fn embedded_clients_reach_the_same_hub_but_never_advertise_the_control_port() {
+    briefing::tls::init();
+    // Substitute a second OS socket for the userspace network, without needing a tailnet in CI.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public = format!("http://{}", listener.local_addr().unwrap());
+    let hub = Arc::new(Hub::new(HubConfig::default()));
+    let (site, server) = Site::start_embedded(hub, listener, |_| None).await.unwrap();
+    assert_ne!(server.local_addr, server.client_addr);
+    assert!(server.client_addr.ip().is_loopback());
+    let local = format!("http://{}", server.client_addr);
+    let created = site.create(demo(), None, Origin::default()).await.unwrap();
+    let client = common::client();
+    let info: serde_json::Value = client
+        .get(format!("{local}/agent/briefings/{}", created.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["url"], format!("{public}/briefing/{}", created.id));
+    assert_eq!(created.scope, Scope::Tailnet);
+    assert_eq!(status(client.get(&created.url)).await, 200);
+    server.stop().await;
+    assert!(client.get(format!("{local}/healthz")).send().await.is_err());
+}
+
 async fn status(request: reqwest::RequestBuilder) -> u16 {
     request.send().await.unwrap().status().as_u16()
 }
