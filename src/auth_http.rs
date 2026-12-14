@@ -299,6 +299,7 @@ async fn login_page(State(auth): State<Arc<AuthRuntime>>, Query(q): Query<NextQu
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Sign in — Briefing</title>
 <style nonce="{n}">
   :root {{ color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
@@ -400,6 +401,7 @@ async fn register_page(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Register Passkey — Briefing</title>
 <style nonce="{n}">
   :root {{ color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
