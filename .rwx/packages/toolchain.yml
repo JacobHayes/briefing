@@ -5,11 +5,18 @@ package: true
 
 tasks:
   # Everything mise.toml declares: rust (+ components, targets), zig, cargo-zigbuild, node.
-  # Also install cmake for aws-lc-sys (pulled in by tailscale-rs) when cross-compiling.
+  # Also install cmake (for aws-lc-sys) and the macOS SDK (for CoreFoundation when cross-linking
+  # aarch64-apple-darwin from Ubuntu via cargo-zigbuild).
   - key: tools
     use: package.use
     run: |
-      sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+      set -euo pipefail
+      sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake xz-utils
+      mkdir -p "$HOME/.local/share/macosx-sdk"
+      curl -fsSL -o /tmp/MacOSX15.5.sdk.tar.xz https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz
+      echo "c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd  /tmp/MacOSX15.5.sdk.tar.xz" | sha256sum -c -
+      tar -xJf /tmp/MacOSX15.5.sdk.tar.xz -C "$HOME/.local/share/macosx-sdk"
+      rm /tmp/MacOSX15.5.sdk.tar.xz
       curl https://mise.run | sh
       export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
       mise trust mise.toml && MISE_YES=1 mise install

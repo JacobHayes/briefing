@@ -15,6 +15,9 @@ tasks:
       TARGET: ${{ parallel.target }}
     run: |
       set -euo pipefail
+      if [ "$TARGET" = aarch64-apple-darwin ]; then
+        export SDKROOT="$HOME/.local/share/macosx-sdk/MacOSX15.5.sdk"
+      fi
       cargo zigbuild --release --locked --target "$TARGET"
       staging="$(mktemp -d)/briefing-$TARGET"
       mkdir -p "$staging" dist
