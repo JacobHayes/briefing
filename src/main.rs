@@ -69,7 +69,7 @@ struct HoldArgs {
     /// initialize handshake (elicitation for Codex, progress otherwise).
     #[arg(long, env = "BRIEFING_HOLD", value_enum, default_value_t = HoldMode::Auto)]
     hold: HoldMode,
-    /// Longest a single brief_user/await_briefing call blocks before returning pending.
+    /// Longest a single await_briefing call blocks before returning pending.
     /// Default is chosen per MCP client (50 s for 60-second clients such as Cursor, 280 s
     /// Codex without elicitation, hours for Claude Code and VS Code).
     #[arg(long, env = "BRIEFING_MAX_WAIT_SECS")]

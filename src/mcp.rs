@@ -22,7 +22,7 @@ use crate::backend::{Backend, Created};
 use crate::bind::Scope;
 use crate::content::{Briefing, schema_value};
 use crate::guidance::show_link;
-use crate::hub::{HarnessSession, Origin};
+use crate::hub::{BriefingStatus, HarnessSession, Origin};
 use crate::response::Outcome;
 
 /// How to keep a long `await_briefing` call alive while the human reads.
@@ -336,6 +336,14 @@ impl BriefingMcp {
         }
     }
 
+    async fn decline(&self, id: &str) -> Result<Outcome, ErrorData> {
+        if self.backend.cancel(id).await.map_err(internal)? {
+            return Ok(Outcome::cancelled());
+        }
+        // Submission may have won the race. Return the stored feedback, not a synthetic cancellation.
+        self.backend.wait(id, Duration::from_secs(1)).await.map_err(internal)
+    }
+
     /// Hold the tool call open with an elicitation so Codex pauses its tool timeout.
     async fn wait_with_elicitation(
         &self,
@@ -378,10 +386,7 @@ impl BriefingMcp {
                                 done => Ok(done),
                             }
                         }
-                        _ => {
-                            let _ = self.backend.cancel(id).await;
-                            Ok(Outcome::cancelled())
-                        }
+                        _ => self.decline(id).await,
                     },
                     other => {
                         tracing::debug!(?other, "elicitation did not complete; falling back to progress wait");
@@ -428,15 +433,13 @@ impl BriefingMcp {
                     "The user has not submitted yet. Call await_briefing again with briefingId \"{id}\" to keep waiting (remind the user of the link {url} if they seem stuck), or cancel_briefing to stop."
                 ),
             ),
-            Outcome::Completed { feedback } => (
-                format!("Briefing {id} completed: {}", feedback.counts()),
-                None,
-                "Respond only to this feedback: act on question answers, treat unresolved questions as still open (not approval), address each comment (location + quoted passage + comment) and each note. Do not repeat the presentation.".to_string(),
-            ),
+            Outcome::Completed { feedback } => {
+                (format!("Briefing {id} completed: {}", feedback.counts()), None, crate::guidance::FEEDBACK.to_string())
+            }
             Outcome::Cancelled { feedback } => (
                 format!("Briefing {id} cancelled: {}", feedback.counts()),
                 None,
-                "The user cancelled the briefing without submitting. Ask how they would like to proceed; do not reopen it unasked.".to_string(),
+                "Stop here. Do not reopen the cancelled briefing unasked.".to_string(),
             ),
         };
         structured(text, &AwaitOutput { briefing_id: id.into(), outcome, url, instructions })
@@ -472,19 +475,14 @@ impl BriefingMcp {
             .create(input, &std::env::current_dir().unwrap_or_default(), self.origin(&ctx))
             .await
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let opened = if created.opened_browser {
-            "A browser was opened on this MCP server's machine, but still show the user the link."
-        } else {
-            "No browser was opened; the user must open the link themselves (they may be on another machine)."
-        };
         Ok(structured(
             format!("{} (briefing {})", show_link(&created.url), created.id),
             &OpenOutput {
                 status: "active".into(),
                 instructions: format!(
-                    "Put this exact link in your reply so the user can open it: {url}. {opened} Then call await_briefing with briefingId \"{id}\"; it blocks until the user submits and returns their feedback. If the call is moved to the background, wait for its completion notification instead of polling. The briefing survives this session; await_briefing with the same briefingId recovers it later.",
-                    url = created.url,
-                    id = created.id,
+                    "{}\nThen call await_briefing with briefingId \"{}\". If backgrounded, wait for completion without polling.",
+                    show_link(&created.url),
+                    created.id,
                 ),
                 briefing_id: created.id,
                 url: created.url,
@@ -509,6 +507,11 @@ impl BriefingMcp {
             .map_err(internal)?
             .ok_or_else(|| ErrorData::invalid_params(format!("unknown briefingId {id}"), None))?;
         let url = info.url.clone().unwrap_or_else(|| format!("(briefing {})", info.title));
+        if info.status != BriefingStatus::Active {
+            // No user interaction for recovery. HTTP waits need a positive budget to issue a request.
+            let outcome = self.backend.wait(&id, Duration::from_secs(1)).await.map_err(internal)?;
+            return Ok(Self::outcome_result(&id, &url, outcome));
+        }
         let (hold, budget) = self.plan(&ctx);
         let max_wait = input.wait_seconds.map(Duration::from_secs).unwrap_or(budget).min(budget);
         let outcome = self.wait_for(&id, &url, &ctx, hold, max_wait).await?;
@@ -538,6 +541,27 @@ impl ServerHandler for BriefingMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn decline_after_submission_preserves_feedback() {
+        use crate::backend::{BackendKind, Site};
+        use crate::bind::BindTarget;
+        use crate::hub::{Hub, HubConfig};
+
+        let hub = Arc::new(Hub::new(HubConfig::default()));
+        let (site, running) = Site::start(hub.clone(), BindTarget::local(None), 0, None, |_| None).await.unwrap();
+        let mcp = BriefingMcp::new(Arc::new(Backend::new(BackendKind::Site(site), false)), HoldMode::Auto, None);
+        let demo = crate::content::demo();
+        let mut body = crate::response::blank_submission(&demo);
+        body["notes"] = serde_json::json!(["already submitted"]);
+        let id = hub.create(demo, None, Origin::default()).unwrap();
+        hub.submit(&id, &body, false).unwrap();
+        let Outcome::Completed { feedback } = mcp.decline(&id).await.unwrap() else {
+            panic!("decline must not hide a submitted result");
+        };
+        assert_eq!(feedback.notes, ["already submitted"]);
+        running.stop().await;
+    }
 
     #[test]
     fn client_profiles() {

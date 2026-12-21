@@ -59,7 +59,7 @@ tasks:
       - tests/**/*
       - assets/**/*
       - integrations/**/*
-      - skills/**/* # checked against generated guidance by `mise run check`
+      - skills/**/* # embedded in the binary as model guidance
 
   # Same packaging as a release, minus the version (see packages/build.yml).
   - key: build

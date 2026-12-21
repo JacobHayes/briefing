@@ -36,9 +36,11 @@ reason to open a briefing more often.
 
 ## Interaction model
 
-Activation is on request or proactive (see `when_to_brief` in `src/guidance.rs`): the agent
-calls `brief_user` after finishing the research and reasoning. The call validates the content,
-registers it, and hands back a link. What the user sees:
+The single-line description in `skills/briefing/SKILL.md` is the activation rule for every
+integration. Brief on request or proactively for contextual decisions, connected findings,
+or reviews where passage-level feedback helps. Respect requests to stay in chat.
+After the research, Pi opens the link and waits in one call; MCP and CLI return a link
+for the agent to relay before waiting. What the user sees:
 
 - **One semantic chunk per screen**, presented as an article: title, one-line purpose, lead
   point, key points, and optional inline details (links cite sources in the text). A single
@@ -144,7 +146,7 @@ explicit `--open true` says so rather than ignoring it silently.
 The model should:
 
 - use semantic units rather than arbitrary word-count chunks, ordered by dependency, one main
-  claim per chunk; 3-8 chunks by default, 10 at most;
+  claim per chunk; use as few chunks as the material needs (10 at most);
 - aim for 3-5 `keyPoints` per chunk (8 at most) and put optional depth that should still be
   read in `details`;
 - use the `tray` (the Context panel) for stable context so it is not repeated on every chunk,

@@ -23,11 +23,12 @@ tool_timeout_sec = 14400
 
 ## How the hold works
 
-When Codex calls `brief_user`, the server (recognising Codex from `clientInfo`) sends a form elicitation whose message contains
+When Codex calls `await_briefing` on an open briefing, the server (recognising Codex from `clientInfo`) sends a form elicitation whose message contains
 the briefing URL. Codex pauses its tool timeout while that prompt is open. Briefing in the
 browser, press **Submit** there, then accept the prompt (or just accept once you're done; the
 server also cancels the prompt itself as soon as the browser submission lands). Declining the
-prompt cancels the briefing.
+prompt cancels an open briefing. If you already submitted, your feedback wins. Recovering
+a finished briefing returns its stored result without another prompt.
 
 If your approval policy disallows MCP elicitations (`approval_policy.granular.mcp_elicitations = false`),
 the elicitation is auto-declined and the briefing is cancelled. Either allow elicitations or run

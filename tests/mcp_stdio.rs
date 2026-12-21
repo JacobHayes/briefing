@@ -265,6 +265,12 @@ fn elicitation_hold_for_codex() {
     assert_eq!(response["result"]["structuredContent"]["status"], "completed", "{response}");
     assert_eq!(response["result"]["structuredContent"]["feedback"]["notes"][0], "via codex");
 
+    // A stored result must not trigger another elicitation, even on a client that
+    // would automatically decline it. request() rejects any intervening message.
+    let recovered =
+        client.request(12, "tools/call", json!({"name": "await_briefing", "arguments": {"briefingId": id}}));
+    assert_eq!(recovered["result"]["structuredContent"]["feedback"]["notes"][0], "via codex");
+
     // Declining the elicitation cancels the briefing.
     let opened = client.request(11, "tools/call", json!({"name": "brief_user", "arguments": demo_presentation()}));
     let id = opened["result"]["structuredContent"]["briefingId"].as_str().unwrap().to_string();
@@ -275,6 +281,9 @@ fn elicitation_hold_for_codex() {
         }
     });
     assert_eq!(response["result"]["structuredContent"]["status"], "cancelled", "{response}");
+    let recovered =
+        client.request(13, "tools/call", json!({"name": "await_briefing", "arguments": {"briefingId": id}}));
+    assert_eq!(recovered["result"]["structuredContent"]["status"], "cancelled");
 }
 
 /// A briefing outlives the MCP server that opened it and the hub that server started: a fresh

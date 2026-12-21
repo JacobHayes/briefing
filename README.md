@@ -69,6 +69,8 @@ Optionally link `skills/briefing` into a harness's skills directory for raw CLI 
 not use the MCP server or Pi extension; those integrations already carry their own guidance.
 
 **3. Ask for one.** Say "brief me on the options for X" or just let the agent decide.
+Expect briefings for decisions that need context, connected findings and reviews worth
+annotating. Direct answers and routine updates stay in chat.
 
 ## How it works
 
@@ -390,9 +392,9 @@ Explicit IPs never fall back. Wildcards (`0.0.0.0`, `::`) listen on all interfac
 
 ```sh
 mise install         # rust (+ clippy, rustfmt, release targets), zig, cargo-zigbuild, node
-mise run check       # full project gate: format, generated skill, clippy -D warnings, tests, Pi extension
+mise run check       # full project gate: format, clippy -D warnings, tests, Pi extension
 mise run pi:check    # focused Pi extension typecheck/smoke
-mise run fix         # format, clippy --fix, regenerate skill
+mise run fix         # format, clippy --fix
 mise run docs:screenshots  # recapture the README screenshots and tour.gif from assets/demo.json
 mise use -g github:JacobHayes/briefing@latest   # or: cargo install --path . --locked
 mise run assets:update
