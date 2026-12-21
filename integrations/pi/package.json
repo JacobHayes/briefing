@@ -19,6 +19,12 @@
       "optional": true
     }
   },
+  "overrides": {
+    "@earendil-works/pi-coding-agent": {
+      "minimatch": "11.0.20",
+      "semver": "7.8.6"
+    }
+  },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",

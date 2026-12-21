@@ -403,7 +403,8 @@ cargo zigbuild --release --target aarch64-apple-darwin   # any release target, f
 
 The build embeds the browser renderer libraries (marked, DOMPurify, highlight.js,
 [Pele](https://pele.run) for Mermaid syntax, Vega, Vega-Lite, vega-embed). `build.rs` installs the versions pinned in
-`assets/package-lock.json` with `npm ci` (or `bun install`) on first build, so Node or Bun must
+`assets/package-lock.json` with `npm ci` (or `bun install`) on first build and when installed
+renderer versions differ from the exact pins in `assets/package.json`. Node or Bun must
 be available; offline builds can point `BRIEFING_VENDOR_DIR` at a directory holding the
 seven files.
 

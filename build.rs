@@ -1,7 +1,7 @@
 //! Embed the browser renderer libraries at build time.
 //!
 //! The libraries are pinned in `assets/package.json` / `assets/package-lock.json`.
-//! If they are not already installed under `assets/node_modules`, this script runs
+//! If the pinned versions are not installed under `assets/node_modules`, this script runs
 //! `npm ci` (or `bun install`) to fetch them, then copies the distributable files
 //! into `OUT_DIR/vendor` where `src/assets.rs` embeds them with `include_bytes!`.
 //!
@@ -58,14 +58,31 @@ fn main() {
     }
 
     let node_modules = assets_dir.join("node_modules");
-    let missing: Vec<&str> =
-        FILES.iter().filter(|(_, rel)| !node_modules.join(rel).is_file()).map(|(name, _)| *name).collect();
-    if !missing.is_empty() {
-        install(&assets_dir, &missing);
+    if !assets_current(&assets_dir) {
+        install(&assets_dir);
+        assert!(assets_current(&assets_dir), "installed browser assets do not match assets/package.json");
     }
     for (name, rel) in FILES {
         copy(&node_modules.join(rel), &out_dir.join(name));
     }
+}
+
+// A lockfile update reruns this script, but the old dist files can still be present.
+fn assets_current(assets: &Path) -> bool {
+    let manifest: serde_json::Value = serde_json::from_slice(include_bytes!("assets/package.json")).unwrap();
+    let modules = assets.join("node_modules");
+    for (name, expected) in manifest["dependencies"].as_object().expect("pinned browser dependencies") {
+        let path = modules.join(name).join("package.json");
+        println!("cargo:rerun-if-changed={}", path.display());
+        if !path.is_file() {
+            return false;
+        }
+        let installed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if installed["version"] != *expected {
+            return false;
+        }
+    }
+    FILES.iter().all(|(_, rel)| modules.join(rel).is_file())
 }
 
 fn copy(from: &Path, to: &Path) {
@@ -75,12 +92,8 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-fn install(assets_dir: &Path, missing: &[&str]) {
-    println!(
-        "cargo:warning=briefing: installing browser assets ({}) with npm/bun in {}",
-        missing.join(", "),
-        assets_dir.display()
-    );
+fn install(assets_dir: &Path) {
+    println!("cargo:warning=briefing: installing pinned browser assets in {}", assets_dir.display());
     let attempts: [(&str, &[&str]); 2] = [
         ("npm", &["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"]),
         ("bun", &["install", "--frozen-lockfile", "--ignore-scripts", "--silent"]),

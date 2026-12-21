@@ -1,7 +1,11 @@
 # Pi integration intent
 
 This is a thin, interactive-TUI adapter over the `briefing` CLI, using Pi's
-structured prompt and tool-exposure APIs (introduced in Pi 0.99.1; checked against Pi 1.0.4).
+structured prompt and tool-exposure APIs (introduced in Pi 0.99.1; checked against Pi 1.10.0).
+The test project overrides Pi's exact pins for minimatch and semver to pick up
+security fixes. Remove the overrides once Pi ships patched versions of both.
+These overrides do not change the user's installed Pi runtime.
+
 Install with `pi install git:github.com/JacobHayes/briefing`; the `briefing` binary
 must be on `PATH`, or selected by `BRIEFING_BIN`.
 

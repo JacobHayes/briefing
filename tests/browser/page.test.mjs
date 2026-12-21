@@ -10,6 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { chromium } from "playwright";
+import assets from "../../assets/package.json" with { type: "json" };
 
 import { serve as serveFile, stopAll } from "./serve.mjs";
 
@@ -119,6 +120,12 @@ test("a comment spanning table cells leaves every row with its own cells", async
   const rows = await page.$$eval(".detail table tr", rows => rows.map(row => [...row.children].map(cell => cell.tagName).join(",")));
   assert.deepEqual(rows, ["TH,TH,TH", "TD,TD,TD", "TD,TD,TD", "TD,TD,TD"]);
   assert.match(await highlighted(page), /beta one[\s\S]*alpha two/);
+  await done(page);
+});
+
+test("the binary serves the pinned DOMPurify version", async () => {
+  const page = await open(await serve());
+  assert.equal(await page.evaluate(() => window.DOMPurify.version), assets.dependencies.dompurify);
   await done(page);
 });
 

@@ -20,24 +20,24 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
   "webpki-tokio",
 ] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-pulldown-cmark = "0.13.4"
+pulldown-cmark = "0.13.6"
 rand = "0.10.3"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
-rmcp = { version = "3.5.1", features = [
+rmcp = { version = "3.9.0", features = [
   "server",
   "transport-io",
   "transport-streamable-http-server",
   "macros",
 ] }
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "0.23.46", default-features = false, features = [
   "ring",
   "std",
   "tls12",
   "logging",
 ] }
 schemars = "1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 tailscale = { version = "0.7.1", features = ["axum"] }
 thiserror = "2.0.21"
@@ -48,8 +48,11 @@ tokio-util = { version = "0.7.19", features = ["io"] }
 toml = "1.1.6"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-url = "2.5.8"
+url = "2.5.9"
 webauthn-rs = { version = "0.6.3", default-features = false }
+
+[build-dependencies]
+serde_json = "1.0.157"
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "blocking"] }
