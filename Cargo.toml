@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23.1"
 bytes = "1"
 futures-util = "0.3.34"
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -21,15 +21,15 @@ hyper-rustls = { version = "0.27", default-features = false, features = [
 ] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 pulldown-cmark = "0.13.6"
-rand = "0.10.3"
+rand = "0.10.5"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
-rmcp = { version = "3.9.0", features = [
+rmcp = { version = "3.16.0", features = [
   "server",
   "transport-io",
   "transport-streamable-http-server",
   "macros",
 ] }
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
   "ring",
   "std",
   "tls12",
@@ -42,12 +42,12 @@ sha2 = "0.11.3"
 tailscale = { version = "0.7.1", features = ["axum"] }
 thiserror = "2.0.21"
 time = "0.3"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
-tokio-util = { version = "0.7.19", features = ["io"] }
-toml = "1.1.6"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 url = "2.5.9"
 webauthn-rs = { version = "0.6.3", default-features = false }
 

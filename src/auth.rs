@@ -34,6 +34,8 @@ use webauthn_rs::prelude::{
     RegisterPublicKeyCredential, RequestChallengeResponse, Uuid, Webauthn, WebauthnBuilder,
 };
 
+use crate::tls::ring_provider;
+
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "dev.hayworks.briefing.client";
 pub const SESSION_COOKIE_NAME: &str = "__Host-briefing_session";
 pub const SESSION_INACTIVE_TTL: u64 = 30 * 86_400;
@@ -634,7 +636,8 @@ impl AuthRuntime {
 
     pub fn browser_tls_config(&self) -> anyhow::Result<Arc<ServerConfig>> {
         let (certs, key) = self.store.load_server_identity()?;
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(ring_provider().into())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .context("build browser TLS ServerConfig")?;
@@ -645,7 +648,8 @@ impl AuthRuntime {
     pub fn agent_tls_config(self: &Arc<Self>) -> anyhow::Result<Arc<ServerConfig>> {
         let (certs, key) = self.store.load_server_identity()?;
         let verifier = Arc::new(DynamicClientCertVerifier { runtime: Arc::clone(self) });
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(ring_provider().into())
+            .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .context("build agent mTLS ServerConfig")?;
@@ -851,7 +855,11 @@ fn build_device_snapshot(store: &AuthStore) -> anyhow::Result<DeviceSnapshot> {
     let verifier = if active_fingerprints.is_empty() {
         None
     } else {
-        Some(WebPkiClientVerifier::builder(Arc::new(roots)).build().context("build WebPkiClientVerifier")?)
+        Some(
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), ring_provider().into())
+                .build()
+                .context("build WebPkiClientVerifier")?,
+        )
     };
     Ok(DeviceSnapshot { mtime, active_fingerprints, verifier })
 }
@@ -922,7 +930,7 @@ impl ClientCertVerifier for DynamicClientCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        ring_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -987,8 +995,10 @@ pub fn build_client_tls_config(tls: &ClientTlsConfig) -> anyhow::Result<rustls::
     let expected_fingerprint = fingerprint_der(server_cert.as_ref());
     let mut roots = RootCertStore::empty();
     roots.add(server_cert).context("add server_cert to root store")?;
-    let inner =
-        rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().context("build WebPkiServerVerifier")?;
+    let provider = Arc::new(ring_provider());
+    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+        .build()
+        .context("build WebPkiServerVerifier")?;
     let verifier = Arc::new(PinnedServerVerifier { inner, expected_fingerprint });
 
     let client_pem = fs::read_to_string(&tls.client_cert)
@@ -998,7 +1008,8 @@ pub fn build_client_tls_config(tls: &ClientTlsConfig) -> anyhow::Result<rustls::
     let client_key =
         PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()).context("parse client private key PEM")?;
 
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![client_cert], client_key)

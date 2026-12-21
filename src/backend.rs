@@ -356,9 +356,11 @@ impl RemoteBackend {
                     .enable_http1()
                     .build()
             }
-            None => {
-                hyper_rustls::HttpsConnectorBuilder::new().with_webpki_roots().https_or_http().enable_http1().build()
-            }
+            None => hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(crate::tls::ring_provider())?
+                .https_or_http()
+                .enable_http1()
+                .build(),
         };
         let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https);
         Ok(Self { client, base: base.trim_end_matches('/').to_string() })

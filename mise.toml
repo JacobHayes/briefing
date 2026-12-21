@@ -8,9 +8,9 @@ lockfile = true
 # needs, locally and in CI: toolchain, clippy/rustfmt, the three release targets, zig +
 # cargo-zigbuild for cross builds, node for the asset embed.
 rust = { version = "latest", profile = "minimal", components = ["clippy", "rustfmt"], targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"] }
-"github:rust-cross/cargo-zigbuild" = "0.23.4"
+"github:rust-cross/cargo-zigbuild" = "0.25.1"
 node = "latest"
-zig = "0.16.0"
+zig = "0.17.1"
 
 [tasks."pi:check"]
 description = "verify the Pi extension typecheck and command-state smoke test"
