@@ -392,7 +392,9 @@ Explicit IPs never fall back. Wildcards (`0.0.0.0`, `::`) listen on all interfac
 
 ```sh
 mise install         # rust (+ clippy, rustfmt, release targets), zig, cargo-zigbuild, node
-mise run check       # full project gate: format, clippy -D warnings, tests, Pi extension
+mise run check       # mise lock check, format, clippy, tests, Pi extension, browser
+mise lock            # refresh mise.lock after changing tools, including task tools
+mise audit --no-global  # optional online tool advisory check (OSV)
 mise run pi:check    # focused Pi extension typecheck/smoke
 mise run fix         # format, clippy --fix
 mise run docs:screenshots  # recapture the README screenshots and tour.gif from assets/demo.json

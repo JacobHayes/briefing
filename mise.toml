@@ -56,6 +56,7 @@ npm run screenshots
 description = "verify the full project: format, clippy, tests, Pi extension, and browser tests"
 run = """
 set -eu
+mise lock --check
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked

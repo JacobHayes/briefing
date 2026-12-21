@@ -34,6 +34,7 @@ tasks:
       - mise.lock
       - build.rs
       - src/**/*
+      - skills/briefing/SKILL.md # embedded by src/guidance.rs
       - assets/**/*
       - README.md
       - LICENSE

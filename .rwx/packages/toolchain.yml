@@ -19,7 +19,9 @@ tasks:
       rm /tmp/MacOSX15.5.sdk.tar.xz
       curl https://mise.run | sh
       export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-      mise trust mise.toml && MISE_YES=1 mise install
+      mise trust mise.toml
+      mise lock --check
+      MISE_YES=1 mise install --locked
       echo "$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin" > "$RWX_ENV/PATH"
     filter:
       - mise.toml
