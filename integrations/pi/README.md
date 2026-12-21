@@ -38,17 +38,24 @@ section on its next ordinary turn.
 ## Cancellation and recovery
 
 Briefings live in a hub, not in the CLI process. Esc, `/brief-cancel`, and the
-operation abort signal run `briefing cancel <id>`, so the running `await` reports
-`cancelled` and the agent is aborted. While `present` is still creating the
-briefing there is no id yet; the cancel is remembered and applied once there is.
+operation abort signal request `briefing cancel <id>`. Pi shows a pending notice,
+including during creation when it must wait for an id. Repeated requests share
+one cancellation. Pi confirms cancellation only after the CLI confirms it or
+`await` reports `cancelled`; the latter aborts the agent. A `cancelled: false`
+reply can mean the user submitted first, so Pi warns and keeps waiting for the
+actual result. A failed or invalid cancel reply also leaves the wait attached:
+retry `/brief-cancel` or run `briefing cancel <id>` using the id in the notice.
+
 `/brief-reopen` redisplays the current link; `/brief-status` lists this session's
 briefings. Every CLI run gets `BRIEFING_SESSION` (the Pi session id) and
 `BRIEFING_HARNESS=pi` unless the user set a session, so briefings are tagged with it.
 
 Session shutdown only stops the wait (`SIGHUP` to `await`), leaving the briefing
 open. Starting a wait records a `briefing-pending` entry (as does a shutdown during
-creation); completion, cancellation, or non-detached failure records
-`briefing-settled`. Resuming a session reattaches to its latest pending briefing
+creation). Completion, cancellation, or an explicit not-found/expired response
+records `briefing-settled`. Other wait failures leave the id pending: retry
+`/brief-result <id>` when the hub is reachable again.
+Resuming a session reattaches to its latest pending briefing
 through the same recovery tool as `/brief-result`: stored feedback if submitted,
 or the same link with the draft intact. New and forked sessions do not
 automatically reattach.
@@ -67,6 +74,8 @@ for Pi's host, with `fake-briefing.mjs` in place of the CLI: no browser, server,
 credentials or model requests. It covers tool exposure, the command section and
 its removal, command replacement, teardown on completion, failure, cancellation,
 abort and shutdown (while the briefing is open and while it is still being
-created), and resume versus new or forked sessions. How Pi itself turns
-exposure and sections into callable tools and transcript patches is Pi's to test;
-real model compliance and terminal appearance are outside this suite.
+created), failed cancellation and retry, transient versus expired recovery,
+shared tool progress and rendering, and resume versus new or forked sessions.
+How Pi itself turns exposure and sections into callable tools and transcript
+patches is Pi's to test; real model compliance and terminal appearance are
+outside this suite.

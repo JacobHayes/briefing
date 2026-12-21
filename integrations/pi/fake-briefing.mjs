@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Stand-in for the `briefing` CLI in smoke-test.mjs. `present`/`demo` create `fixture-id`,
 // taking BRIEFING_TEST_CREATE_MS to do it (as starting the hub can). BRIEFING_TEST_STATUS picks
-// what `await` returns: completed (default), cancelled, failed, or wait (block until `cancel`
-// records the id in BRIEFING_TEST_DIR, or until a signal stops the wait).
+// what `await` returns: completed (default), cancelled, pending, failed, expired, or wait (block until
+// `cancel` succeeds or a signal stops the wait). BRIEFING_TEST_CANCEL overrides the cancel reply.
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -26,12 +26,27 @@ if (command === "schema") {
     }, Number(process.env.BRIEFING_TEST_CREATE_MS || 0)),
   );
 } else if (command === "cancel") {
-  appendFileSync(cancelled(), `${id}\n`);
-  console.log(JSON.stringify({ briefingId: id, cancelled: true }));
+  appendFileSync(join(process.env.BRIEFING_TEST_DIR, "attempts"), `${id}\n`);
+  const reply = process.env.BRIEFING_TEST_CANCEL;
+  if (reply === "failed") {
+    console.error("fixture hub unreachable");
+    process.exitCode = 1;
+  } else if (reply === "malformed") {
+    console.log(JSON.stringify({ briefingId: id, cancelled: "true" }));
+  } else {
+    const accepted = reply !== "false";
+    if (accepted) appendFileSync(cancelled(), `${id}\n`);
+    console.log(JSON.stringify({ briefingId: id, cancelled: accepted }));
+  }
 } else if (command === "await") {
   const status = process.env.BRIEFING_TEST_STATUS || "completed";
+  if (status === "expired") {
+    console.error(`error: briefing ${id} not found (it may have expired)`);
+    process.exit(1);
+  }
   const finish = (status) => {
-    console.log(JSON.stringify({ briefingId: id, status, feedback: { questions: [], annotations: [], notes: [] } }));
+    const feedback = status === "pending" ? undefined : { questions: [], annotations: [], notes: [] };
+    console.log(JSON.stringify({ briefingId: id, status, feedback }));
     process.exit(0);
   };
   const isCancelled = () => {

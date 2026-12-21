@@ -12,7 +12,7 @@
 // the same link with the draft intact) and `/brief-status` lists this session's.
 //
 // Every briefing the extension opens is recorded in the Pi session (`briefing-pending`, then
-// `briefing-settled` once it completes, is cancelled or fails). Ending or killing Pi while one is
+// `briefing-settled` once it completes, is cancelled or expires). Ending or killing Pi while one is
 // open only stops the wait, and resuming that session reattaches to it through the same
 // recovery path as `/brief-result`: the stored feedback if the user already submitted,
 // otherwise the same link and a new wait.
@@ -20,7 +20,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 
-import { VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type SessionEntry, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { matchesKey, Text } from "@earendil-works/pi-tui";
 
 const BINARY = process.env.BRIEFING_BIN || "briefing";
@@ -54,10 +54,16 @@ type CliResult = { briefingId: string } & (
 
 /** The running `await`. `detached` marks one stopped because Pi is going away, which leaves its
  * briefing open. */
-type Active = { child: ChildProcess; id: string; ready?: ReadyEvent; detached?: boolean };
+type Active = {
+  child: ChildProcess;
+  id: string;
+  ready?: ReadyEvent;
+  detached?: boolean;
+  cancellation?: Promise<void> | "confirmed";
+};
 
 /** A briefing being created, before its id is known: what to do with it once it is. */
-type Creating = { cancelled: boolean; shutdown: boolean };
+type Creating = { cancelRequested: boolean; shutdown: boolean };
 
 /** Run the CLI and return its stdout; rejects with stderr on a non-zero exit. */
 function runCapture(args: string[], options: { stdin?: string; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
@@ -83,14 +89,6 @@ function sessionEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
   return { ...process.env, BRIEFING_SESSION: ctx.sessionManager.getSessionId(), BRIEFING_HARNESS: "pi" };
 }
 
-/** Cancel the briefing itself; an `await` on it then returns `cancelled`. */
-function cancelBriefing(id: string): Promise<void> {
-  return runCapture(["cancel", id]).then(
-    () => {},
-    () => {},
-  );
-}
-
 function parseStringArray(text: string, label: string): string[] {
   const value = JSON.parse(text);
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
@@ -112,7 +110,7 @@ export function supportsPi(version: string): boolean {
 export function pendingBriefingId(entries: SessionEntry[]): string | undefined {
   const open: string[] = [];
   for (const entry of entries) {
-    if (entry.type !== "custom") continue;
+    if (entry.type !== "custom" || (entry.customType !== PENDING_ENTRY && entry.customType !== SETTLED_ENTRY)) continue;
     const id = (entry.data as { id?: unknown } | undefined)?.id;
     if (typeof id !== "string") continue;
     const at = open.indexOf(id);
@@ -162,20 +160,62 @@ export default function briefingExtension(pi: ExtensionAPI) {
     return forced?.tool === RESULT_TOOL_NAME ? forced.id : undefined;
   }
 
+  /** Esc and Pi's abort signal can arrive together. Keep one request until it fails or the wait ends. */
+  function requestCancel(ctx: ExtensionContext) {
+    if (creating) {
+      if (creating.shutdown || creating.cancelRequested) return;
+      creating.cancelRequested = true;
+      ctx.ui.notify("Cancelling briefing once it is created...", "info");
+      return;
+    }
+    const record = active;
+    if (!record) return ctx.ui.notify("No briefing is open", "warning");
+    if (record.detached || record.cancellation) return;
+    ctx.ui.notify(`Cancelling briefing ${record.id}...`, "info");
+    record.cancellation = cancelBriefing(record, ctx);
+    return record.cancellation;
+  }
+
+  /** A successful process exit can still mean there was nothing to cancel. */
+  async function cancelBriefing(record: Active, ctx: ExtensionContext) {
+    const { id } = record;
+    try {
+      const reply = JSON.parse(await runCapture(["cancel", id], { env: sessionEnv(ctx) }));
+      if (active !== record || record.detached) return;
+      if (reply?.briefingId !== id || typeof reply.cancelled !== "boolean") {
+        throw new Error("unexpected briefing cancel response");
+      }
+      if (reply.cancelled) {
+        record.cancellation = "confirmed";
+        ctx.ui.notify(`Briefing ${id} cancelled`, "info");
+        return;
+      }
+      record.cancellation = undefined;
+      ctx.ui.notify(`No open briefing ${id} to cancel; it may already be finished. Check /brief-status or retry /brief-cancel.`, "warning");
+    } catch (error) {
+      if (active !== record || record.detached) return;
+      record.cancellation = undefined;
+      ctx.ui.notify(`Could not cancel briefing ${id}: ${describe(error).trim()}. Retry /brief-cancel or run briefing cancel ${id}.`, "error");
+    }
+  }
+
   /** Create a briefing (`present`/`demo` args), then wait for its feedback. */
   async function presentAndAwait(args: string[], stdin: string | undefined, ctx: ExtensionContext, signal?: AbortSignal, onReady?: (ready: ReadyEvent) => void): Promise<CliResult> {
     if (active || creating) throw new Error("A briefing is already open; wait for it or /brief-cancel");
     // Esc, aborts, /brief-cancel and shutdown during creation are remembered and applied once
     // the id is known.
-    const state: Creating = { cancelled: false, shutdown: false };
+    const state: Creating = { cancelRequested: false, shutdown: false };
     creating = state;
     ctx.ui.setWorkingMessage("Preparing briefing...");
-    const disposeInterrupt = onInterrupt(ctx, signal, () => (state.cancelled = true));
+    const disposeInterrupt = onInterrupt(ctx, signal, () => void requestCancel(ctx));
     let created: Created;
     try {
       created = JSON.parse(await runCapture(args, { stdin, env: sessionEnv(ctx) })) as Created;
     } catch (error) {
       ctx.ui.setWorkingMessage();
+      if (state.cancelRequested && !state.shutdown) {
+        ctx.ui.notify(`Could not confirm cancellation: creation failed (${describe(error).trim()}). Check /brief-status.`, "error");
+      }
       throw error;
     } finally {
       if (creating === state) creating = undefined;
@@ -187,10 +227,8 @@ export default function briefingExtension(pi: ExtensionAPI) {
       pi.appendEntry(PENDING_ENTRY, { id });
       throw new Error(`Pi is shutting down; recover briefing ${id} later with /brief-result ${id}`);
     }
-    // Cancelled before the wait began: cancel it first, so `await` returns `cancelled` at once.
-    const cancelledEarly = state.cancelled || signal?.aborted;
-    if (cancelledEarly) await cancelBriefing(id);
-    return awaitBriefing(id, ctx, cancelledEarly ? undefined : signal, onReady);
+    // Install the wait before sending an early cancel, so failures can be retried on the same id.
+    return awaitBriefing(id, ctx, signal, onReady, state.cancelRequested);
   }
 
   /** Call `interrupt` on Esc or once `signal` aborts (at once if it already has); returns the
@@ -210,8 +248,8 @@ export default function briefingExtension(pi: ExtensionAPI) {
 
   /** Wait for a briefing's feedback; `onReady` fires once the link is known. Esc and aborts
    * cancel the briefing, so `await` returns `cancelled` rather than being killed. */
-  function awaitBriefing(id: string, ctx: ExtensionContext, signal?: AbortSignal, onReady?: (ready: ReadyEvent) => void): Promise<CliResult> {
-    if (active) return Promise.reject(new Error("A briefing is already open; wait for it or /brief-cancel"));
+  async function awaitBriefing(id: string, ctx: ExtensionContext, signal?: AbortSignal, onReady?: (ready: ReadyEvent) => void, cancelEarly = false): Promise<CliResult> {
+    if (active || creating) throw new Error("A briefing is already open; wait for it or /brief-cancel");
     const child = spawn(BINARY, ["await", id, "--json"], { stdio: ["ignore", "pipe", "pipe"], env: sessionEnv(ctx) });
     const record: Active = { child, id };
     active = record;
@@ -219,7 +257,8 @@ export default function briefingExtension(pi: ExtensionAPI) {
     const settle = (status: string) => pi.appendEntry(SETTLED_ENTRY, { id, status });
 
     ctx.ui.setWorkingMessage("Preparing briefing...");
-    const disposeInterrupt = onInterrupt(ctx, signal, () => void cancelBriefing(id));
+    if (cancelEarly) record.cancellation = cancelBriefing(record, ctx);
+    const disposeInterrupt = onInterrupt(ctx, signal, () => void requestCancel(ctx));
 
     let stdout = "";
     child.stdout!.on("data", (d) => (stdout += d));
@@ -241,35 +280,49 @@ export default function briefingExtension(pi: ExtensionAPI) {
       onReady?.(ready);
     });
 
-    return new Promise<CliResult>((resolve, reject) => {
-      child.on("error", reject);
-      child.on("close", (code) => {
-        if (code !== 0) return reject(new Error(stderrLines.join("\n") || `briefing exited with ${code}`));
-        try {
-          resolve(JSON.parse(stdout) as CliResult);
-        } catch (error) {
-          reject(error);
+    try {
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      if (code !== 0) throw new Error(stderrLines.join("\n") || `briefing exited with ${code}`);
+      const result = JSON.parse(stdout) as CliResult;
+      if (result?.briefingId !== id || !["pending", "completed", "cancelled"].includes(result.status)) {
+        throw new Error("unexpected briefing await response");
+      }
+      if (result.status !== "pending") {
+        settle(result.status);
+        // The waiter may see the final outcome before the cancel subprocess exits.
+        if (record.cancellation instanceof Promise && !record.detached) {
+          ctx.ui.notify(`Briefing ${id} ${result.status}`, "info");
         }
-      });
-    })
-      .then(
-        (result) => {
-          if (result.status !== "pending") settle(result.status);
-          return result;
-        },
-        (error) => {
-          // A detached briefing is still open for the user; anything else is over.
-          if (!record.detached) settle("failed");
-          throw error;
-        },
-      )
-      .finally(() => {
-        disposeInterrupt();
-        if (active === record) active = undefined;
-        ctx.ui.setWorkingMessage();
-        ctx.ui.setStatus("briefing", undefined);
-        ctx.ui.setWidget("briefing", undefined);
-      });
+      }
+      return result;
+    } catch (error) {
+      // A simultaneous wait failure must not hide the outcome of the cancel request.
+      if (!record.detached && record.cancellation instanceof Promise) await record.cancellation;
+      if (record.detached) throw error;
+      if (record.cancellation === "confirmed") {
+        settle("cancelled");
+        throw error;
+      }
+      // The CLI has no dedicated exit code for a missing id. Only its explicit not-found
+      // diagnostics are terminal; transport, spawn and parse failures leave the id recoverable.
+      if (
+        stderrLines.includes(`error: briefing ${id} not found (it may have expired)`) ||
+        stderrLines.includes("error: briefing not found on the hub")
+      ) {
+        settle("expired");
+        throw error;
+      }
+      throw new Error(`${describe(error)}. Recover briefing ${id} with /brief-result ${id}`);
+    } finally {
+      disposeInterrupt();
+      if (active === record) active = undefined;
+      ctx.ui.setWorkingMessage();
+      ctx.ui.setStatus("briefing", undefined);
+      ctx.ui.setWidget("briefing", undefined);
+    }
   }
 
   function recover(id: string, prompt: string, message: string) {
@@ -297,6 +350,56 @@ export default function briefingExtension(pi: ExtensionAPI) {
     }, 0);
   }
 
+  /** All three tools show the same progress and return only submitted feedback. */
+  function interaction(
+    name: "brief_user" | typeof DEMO_TOOL_NAME | typeof RESULT_TOOL_NAME,
+  ): Pick<ToolDefinition, "name" | "execute" | "renderResult"> {
+    const demo = name === DEMO_TOOL_NAME;
+    const recovery = name === RESULT_TOOL_NAME;
+    const title = demo ? "Briefing demo" : "Briefing";
+    return {
+      name,
+      async execute(_toolCallId, params, signal, onUpdate, ctx) {
+        const id = recovery ? forcedResultId() : undefined;
+        if (recovery && !id) throw new Error("Missing briefing id");
+        const onReady = ({ briefingId, url }: ReadyEvent) => {
+          onUpdate?.({
+            content: [{ type: "text", text: `Briefing: ${url}` }],
+            details: { status: "open", briefingId, url },
+          });
+        };
+        try {
+          const result = id
+            ? await awaitBriefing(id, ctx, signal, onReady)
+            : await presentAndAwait([demo ? "demo" : "present", "--json"], demo ? undefined : JSON.stringify(params), ctx, signal, onReady);
+          const { briefingId, status } = result;
+          if (status === "pending") throw new Error(`Briefing ${briefingId} is still open; resume with /brief-result ${briefingId}`);
+          if (status === "cancelled") {
+            ctx.abort();
+            throw new Error(recovery ? `Briefing ${briefingId} cancelled` : `${title} cancelled by user`);
+          }
+          const details = { status, briefingId, feedback: result.feedback };
+          return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+        } finally {
+          if (demo || recovery) clearForced();
+        }
+      },
+
+      renderResult(result, { expanded, isPartial }, theme) {
+        const details = result.details as { url?: string; feedback?: Feedback } | undefined;
+        if (isPartial && details?.url) {
+          let text = theme.fg("warning", "Briefing: ") + theme.fg("accent", details.url);
+          if (expanded) text += `\n${theme.fg("dim", "Esc or /brief-cancel to cancel")}`;
+          return new Text(text, 0, 0);
+        }
+        if (isPartial) return new Text(theme.fg("warning", recovery ? "Recovering briefing..." : "Preparing briefing..."), 0, 0);
+        if (!details?.feedback) return new Text(result.content[0]?.type === "text" ? result.content[0].text : "", 0, 0);
+        const heading = recovery ? "Briefing recovered" : `${title} complete`;
+        return new Text(theme.fg("success", `✓ ${heading}`) + theme.fg("muted", ` - ${summary(details.feedback)}`), 0, 0);
+      },
+    };
+  }
+
   pi.on("session_start", async (event, ctx) => {
     if (ctx.mode !== "tui") return;
     let schema: any;
@@ -312,7 +415,7 @@ export default function briefingExtension(pi: ExtensionAPI) {
     }
 
     pi.registerTool({
-      name: DEMO_TOOL_NAME,
+      ...interaction(DEMO_TOOL_NAME),
       exposure: "model-only",
       label: "Briefing Demo",
       description: "Open the bundled briefing demo and return the user's feedback. Used only by /brief-demo.",
@@ -320,47 +423,13 @@ export default function briefingExtension(pi: ExtensionAPI) {
       executionMode: "sequential",
       parameters: { type: "object", properties: {}, additionalProperties: false } as any,
 
-      async execute(_toolCallId, _params, signal, onUpdate, toolCtx) {
-        try {
-          const result = await presentAndAwait(["demo", "--json"], undefined, toolCtx, signal, (ready) => {
-            onUpdate?.({
-              content: [{ type: "text", text: `Briefing: ${ready.url}` }],
-              details: { status: "open", briefingId: ready.briefingId, url: ready.url },
-            });
-          });
-          if (result.status !== "completed") {
-            toolCtx.abort();
-            throw new Error("Briefing demo cancelled by user");
-          }
-          const feedback = result.feedback;
-          return {
-            content: [{ type: "text", text: JSON.stringify({ status: "completed", briefingId: result.briefingId, feedback }) }],
-            details: { status: "completed", briefingId: result.briefingId, feedback },
-          };
-        } finally {
-          clearForced();
-        }
-      },
-
       renderCall(_args, theme) {
         return new Text(theme.fg("toolTitle", theme.bold("briefing_demo ")) + theme.fg("muted", "bundled demo"), 0, 0);
-      },
-
-      renderResult(result, { expanded, isPartial }, theme) {
-        const details = result.details as { status?: string; url?: string; feedback?: Feedback } | undefined;
-        if (isPartial && details?.url) {
-          let text = theme.fg("warning", "Briefing: ") + theme.fg("accent", details.url);
-          if (expanded) text += `\n${theme.fg("dim", "Esc or /brief-cancel to cancel")}`;
-          return new Text(text, 0, 0);
-        }
-        if (isPartial) return new Text(theme.fg("warning", "Preparing briefing..."), 0, 0);
-        if (!details?.feedback) return new Text(result.content[0]?.type === "text" ? result.content[0].text : "", 0, 0);
-        return new Text(theme.fg("success", "✓ Briefing demo complete") + theme.fg("muted", ` - ${summary(details.feedback)}`), 0, 0);
       },
     });
 
     pi.registerTool({
-      name: RESULT_TOOL_NAME,
+      ...interaction(RESULT_TOOL_NAME),
       exposure: "model-only",
       label: "Briefing Result",
       description: "Recover a briefing by id and return its stored feedback or wait for it. Used only by /brief-result.",
@@ -368,50 +437,14 @@ export default function briefingExtension(pi: ExtensionAPI) {
       executionMode: "sequential",
       parameters: { type: "object", properties: {}, additionalProperties: false } as any,
 
-      async execute(_toolCallId, _params, signal, onUpdate, toolCtx) {
-        const id = forcedResultId();
-        if (!id) throw new Error("Missing briefing id");
-        try {
-          const result = await awaitBriefing(id, toolCtx, signal, (ready) => {
-            onUpdate?.({
-              content: [{ type: "text", text: `Briefing: ${ready.url}` }],
-              details: { status: "open", briefingId: ready.briefingId, url: ready.url },
-            });
-          });
-          if (result.status !== "completed") {
-            toolCtx.abort();
-            throw new Error(`Briefing ${id} ${result.status}`);
-          }
-          const feedback = result.feedback;
-          return {
-            content: [{ type: "text", text: JSON.stringify({ status: "completed", briefingId: result.briefingId, feedback }) }],
-            details: { status: "completed", briefingId: result.briefingId, feedback },
-          };
-        } finally {
-          clearForced();
-        }
-      },
-
       renderCall(_args, theme) {
         const id = forcedResultId() ?? "briefing";
         return new Text(theme.fg("toolTitle", theme.bold("briefing_result ")) + theme.fg("muted", id), 0, 0);
       },
-
-      renderResult(result, { expanded, isPartial }, theme) {
-        const details = result.details as { status?: string; url?: string; feedback?: Feedback } | undefined;
-        if (isPartial && details?.url) {
-          let text = theme.fg("warning", "Briefing: ") + theme.fg("accent", details.url);
-          if (expanded) text += `\n${theme.fg("dim", "Esc or /brief-cancel to cancel")}`;
-          return new Text(text, 0, 0);
-        }
-        if (isPartial) return new Text(theme.fg("warning", "Recovering briefing..."), 0, 0);
-        if (!details?.feedback) return new Text(result.content[0]?.type === "text" ? result.content[0].text : "", 0, 0);
-        return new Text(theme.fg("success", "✓ Briefing recovered") + theme.fg("muted", ` - ${summary(details.feedback)}`), 0, 0);
-      },
     });
 
     pi.registerTool({
-      name: "brief_user",
+      ...interaction("brief_user"),
       exposure: "model-only",
       label: "Brief the user",
       description:
@@ -422,41 +455,11 @@ export default function briefingExtension(pi: ExtensionAPI) {
       executionMode: "sequential",
       parameters: schema,
 
-      async execute(_toolCallId, params, signal, onUpdate, toolCtx) {
-        const result = await presentAndAwait(["present", "--json"], JSON.stringify(params), toolCtx, signal, (ready) => {
-          onUpdate?.({
-            content: [{ type: "text", text: `Briefing: ${ready.url}` }],
-            details: { status: "open", briefingId: ready.briefingId, url: ready.url },
-          });
-        });
-        if (result.status !== "completed") {
-          toolCtx.abort();
-          throw new Error("Briefing cancelled by user");
-        }
-        const feedback = result.feedback;
-        return {
-          content: [{ type: "text", text: JSON.stringify({ status: "completed", briefingId: result.briefingId, feedback }) }],
-          details: { status: "completed", briefingId: result.briefingId, feedback },
-        };
-      },
-
       renderCall(args, theme) {
         const input = args as { title?: unknown; chunks?: unknown };
         const title = typeof input.title === "string" ? input.title : "briefing";
         const count = Array.isArray(input.chunks) ? input.chunks.length : 0;
         return new Text(theme.fg("toolTitle", theme.bold("brief_user ")) + theme.fg("muted", `${title} (${count} chunks)`), 0, 0);
-      },
-
-      renderResult(result, { expanded, isPartial }, theme) {
-        const details = result.details as { status?: string; url?: string; feedback?: Feedback } | undefined;
-        if (isPartial && details?.url) {
-          let text = theme.fg("warning", "Briefing: ") + theme.fg("accent", details.url);
-          if (expanded) text += `\n${theme.fg("dim", "Esc or /brief-cancel to cancel")}`;
-          return new Text(text, 0, 0);
-        }
-        if (isPartial) return new Text(theme.fg("warning", "Preparing briefing..."), 0, 0);
-        if (!details?.feedback) return new Text(result.content[0]?.type === "text" ? result.content[0].text : "", 0, 0);
-        return new Text(theme.fg("success", "✓ Briefing complete") + theme.fg("muted", ` - ${summary(details.feedback)}`), 0, 0);
       },
     });
 
@@ -530,10 +533,7 @@ export default function briefingExtension(pi: ExtensionAPI) {
     description: "Cancel the open briefing",
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") return ctx.ui.notify("Briefings require Pi's interactive TUI", "error");
-      if (creating) creating.cancelled = true;
-      else if (active) cancelBriefing(active.id);
-      else return ctx.ui.notify("No briefing is open", "warning");
-      ctx.ui.notify("Briefing cancelled", "info");
+      await requestCancel(ctx);
     },
   });
 
